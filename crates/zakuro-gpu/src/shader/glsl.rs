@@ -823,7 +823,7 @@ const INPUT_WORD_VULKAN: &str = r#"uint input_word(uint index) {
 /// texel or not
 const INPUT_WORD_GL: &str = r#"uint input_word(uint index) {
     uint within = index & 4095u;
-    return texelFetch(pica_inputs, ivec2(int(within >> 2u), int(index >> 12u)))[int(within & 3u)];
+    return texelFetch(pica_inputs, ivec2(int(within >> 2u), int(index >> 12u)), 0)[int(within & 3u)];
 }
 
 "#;

@@ -240,8 +240,8 @@ impl<'a> Translator<'a> {
     /// the OpenGL rasterizer's flavor: the varyings its uber fragment shader
     /// reads, the depth left raw for the fragment's own scale and offset, and
     /// the position placed like to_screen places it, an upside down buffer's
-    /// rows flipped here, z kept in the PICA's -w..0 and handed to the clip
-    /// distance so GL clips the volume the PICA does
+    /// rows flipped here, z kept in the PICA's -w..0, which GL's own clip and
+    /// the fragment's near-side discard cut to the volume the PICA draws
     fn shader_gl(self, semantics: &[u32; SEMANTICS]) -> String {
         let (run, flows) = self.run();
         let mut out = String::with_capacity(run.len() + 8192);
@@ -956,8 +956,10 @@ const EPILOGUE: &str = r#"    if (position.w > 1e-5) {
 
 /// the OpenGL flavor's main from the position on: the same 16th-of-a-pixel
 /// placement and the same z nudges, the buffer's rows flipped when it runs from
-/// its top, GL clipping the PICA's -w..0 thru the clip distance, and the
-/// already placed NDC taking the whole target as its viewport
+/// its top, the already placed NDC taking the whole target as its viewport, and
+/// z left in the PICA's -w..0 for GL's clip and the fragment's discard to cut
+/// to (no gl_ClipDistance here, Intel's GL driver refuses to link a program
+/// whose vertex stage writes it)
 const EPILOGUE_GL: &str = r#"    // z on an end of the range the PICA draws when it misses one only by
     // rounding, as clip_triangle has it
     float z_over_w = position.z / position.w;
@@ -976,9 +978,9 @@ const EPILOGUE_GL: &str = r#"    // z on an end of the range the PICA draws when
     } else {
         gl_Position = vec4(position.xy, position.z, position.w);
     }
-    // the PICA draws -w <= z <= 0, GL's own clip keeps z past -w, this keeps it
-    // under 0, so between them the volume is the PICA's
-    gl_ClipDistance[0] = -position.z;
+    // the PICA draws -w <= z <= 0, GL's own clip keeps z past -w and the
+    // fragment shader discards past 0, so between them the volume is the
+    // PICA's; a vertex stage writing gl_ClipDistance cannot link on Intel
 "#;
 
 #[cfg(test)]

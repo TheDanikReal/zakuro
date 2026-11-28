@@ -485,6 +485,11 @@ vec4 tev_combine(vec4 primary, vec4 fragment_primary, vec4 fragment_secondary, v
     return previous;
 }
 void main() {
+    // the PICA draws -w <= z <= 0 only, and GL's own volume clips z past -w;
+    // the near side discards here, since a vertex stage writing gl_ClipDistance
+    // fails to link on Intel's GL driver (every varying a "Type mismatch", then
+    // "Out of resource error")
+    if (pica_depth > 0.0) discard;
     float depth = pica_depth * depth_scale + depth_offset;
     if (w_buffer) depth /= max(pica_inverse_w, 1e-20);
     gl_FragDepth = clamp(depth, 0.0, 1.0);

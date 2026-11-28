@@ -751,16 +751,21 @@ layout(location = 4) out vec4 out_quaternion;
 layout(location = 5) out vec4 out_view;
 "#;
 
-/// the outputs the OpenGL uber fragment stage reads, by the names it reads them
-const OUT_GL: &str = r#"layout(location = 0) out vec4 vertex_color;
-layout(location = 1) noperspective out float pica_depth;
-layout(location = 2) noperspective out float pica_inverse_w;
-layout(location = 3) out vec2 uv0;
-layout(location = 4) out vec2 uv1;
-layout(location = 5) out vec2 uv2;
-layout(location = 6) out float q0;
-layout(location = 7) out vec4 quaternion;
-layout(location = 8) out vec3 view;
+/// the outputs the OpenGL uber fragment stage reads, by the names it reads
+/// them, declared like the pass-through vertex stage declares them: no
+/// explicit locations, the fragment's ins matching by name alone, since a
+/// location on the vertex side alone reads to Intel's GL linker as a
+/// disagreement over every varying ("Type mismatch", then "Out of resource
+/// error"), where the same pair of stages w/o locations links
+const OUT_GL: &str = r#"out vec4 vertex_color;
+noperspective out float pica_depth;
+noperspective out float pica_inverse_w;
+out vec2 uv0;
+out vec2 uv1;
+out vec2 uv2;
+out float q0;
+out vec4 quaternion;
+out vec3 view;
 "#;
 
 /// what the vertex stage reads besides its program, the same layouts so the
@@ -885,7 +890,7 @@ fn header() -> String {
 /// its rows run from the top
 fn header_gl() -> String {
     format!(
-        "#version 430\n\n{}\nuniform vec2 buffer_size;\nuniform int flip;\n\n{}{}",
+        "#version 430 core\n\n{}\nuniform vec2 buffer_size;\nuniform int flip;\n\n{}{}",
         OUT_GL,
         SHADING_BLOCK.replace("{SET}", ""),
         HELPERS.replace("{VERTEX_INDEX}", "gl_VertexID"),

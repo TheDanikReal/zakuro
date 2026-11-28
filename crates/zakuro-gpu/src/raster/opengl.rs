@@ -3315,10 +3315,27 @@ unsafe fn link_program(
             }
             gl.link_program(program);
             if !gl.get_program_link_status(program) {
-                return Err(format!(
-                    "OpenGL program failed to link: {}",
-                    gl.get_program_info_log(program)
-                ));
+                // the driver's report of itself, and the two shaders that would
+                // not link, on disk, so a link the driver refuses but the
+                // sources survive says what it ran on and what it refused
+                let since = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|since| since.as_millis())
+                    .unwrap_or_default();
+                let mut message = format!(
+                    "OpenGL program failed to link: {} (GL on {}, {}, {})",
+                    gl.get_program_info_log(program),
+                    gl.get_parameter_string(glow::VENDOR),
+                    gl.get_parameter_string(glow::RENDERER),
+                    gl.get_parameter_string(glow::VERSION),
+                );
+                for (kind, source) in [("vertex", vertex_source), ("fragment", fragment_source)] {
+                    let path = std::env::temp_dir().join(format!("zakuro-link-{since}-{kind}.glsl"));
+                    if std::fs::write(&path, source).is_ok() {
+                        message.push_str(&format!(", the {} shader is at {}", kind, path.display()));
+                    }
+                }
+                return Err(message);
             }
             Ok(())
         })();

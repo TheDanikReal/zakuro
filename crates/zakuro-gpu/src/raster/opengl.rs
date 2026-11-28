@@ -614,18 +614,20 @@ struct CachedTexture {
         floats: Vec<f32>,
         uniforms: Uniforms,
     },
-    /// the GPU shades: the shading block and the input registers ride the
-    /// storage buffers, the translated program runs, and GL clips and culls
-    /// the triangles the topology names
+    /// the GPU shades: the translated program runs, its uniforms and the input
+    /// registers' words ride uniform arrays and a texture, and GL clips and
+    /// culls the triangles the topology names
     Shaded {
         program: glow::Program,
         uniforms: Uniforms,
+        /// where the shading words' uniform arrays sit
+        shading: ShadingUniforms,
         /// the target's own size, which the placed position divides by
         buffer_size: Option<glow::UniformLocation>,
         /// whether the buffer's rows run from their top
         flip: Option<glow::UniformLocation>,
         flipped: bool,
-        /// the words the Shading block holds, uniforms first
+        /// the words the vertex stage's uniform arrays fill, uniforms first
         words: Vec<u32>,
         /// each input vertex's registers the program reads, four floats each
         inputs: Vec<u8>,
@@ -1022,10 +1024,9 @@ pub(crate) struct OpenGlRasterizer {
     /// the vertex programs the GL shades draws with, by the program's
     /// fingerprint, its entry point and the semantics it hands the varyings by
     shaded_programs: HashMap<ShadedKey, Result<ShadedProgram, String>>,
-    /// the block the vertex stage reads its uniforms and state out of
-    shading_buffer: glow::Buffer,
-    /// the block each input vertex's registers ride to the vertex stage
-    inputs_buffer: glow::Buffer,
+    /// the texture the input registers' words upload into, which the vertex
+    /// stage reads its inputs out of
+    inputs_texture: glow::Texture,
     /// the triangles of a shaded draw, into the input block's vertices
     indices_buffer: glow::Buffer,
 }
@@ -1038,10 +1039,45 @@ type ShadedKey = (u64, u32, [u32; crate::shader::glsl::SEMANTICS]);
 struct ShadedProgram {
     program: glow::Program,
     uniforms: Uniforms,
+    /// where the shading words' uniform arrays sit
+    shading: ShadingUniforms,
     /// the target's own size, which the placed position divides by
     buffer_size: Option<glow::UniformLocation>,
     /// whether the buffer's rows run from its top
     flip: Option<glow::UniformLocation>,
+}
+
+/// where a translated vertex stage's uniform arrays sit, the ones the shading
+/// words fill; a program that reads none of a field's words has it stripped,
+/// so every one is optional
+#[derive(Clone)]
+struct ShadingUniforms {
+    floats: Option<glow::UniformLocation>,
+    integers: Option<glow::UniformLocation>,
+    bools: Option<glow::UniformLocation>,
+    semantics: Option<glow::UniformLocation>,
+    depth_map: Option<glow::UniformLocation>,
+    viewport: Option<glow::UniformLocation>,
+    attributes: Option<glow::UniformLocation>,
+    defaults: Option<glow::UniformLocation>,
+}
+
+impl ShadingUniforms {
+    /// where one program's arrays sit, fetched once after the link
+    fn for_program(gl: &glow::Context, program: glow::Program) -> ShadingUniforms {
+        unsafe {
+            ShadingUniforms {
+                floats: gl.get_uniform_location(program, "floats[0]"),
+                integers: gl.get_uniform_location(program, "integers[0]"),
+                bools: gl.get_uniform_location(program, "bools"),
+                semantics: gl.get_uniform_location(program, "semantics[0]"),
+                depth_map: gl.get_uniform_location(program, "depth_map"),
+                viewport: gl.get_uniform_location(program, "viewport"),
+                attributes: gl.get_uniform_location(program, "attributes[0]"),
+                defaults: gl.get_uniform_location(program, "defaults[0]"),
+            }
+        }
+    }
 }
 
 impl Drop for OpenGlRasterizer {
@@ -1062,10 +1098,9 @@ impl Drop for OpenGlRasterizer {
         unsafe {
             self.gl.delete_texture(self.lookup_tables);
             self.gl.delete_texture(self.dummy_texture);
+            self.gl.delete_texture(self.inputs_texture);
             self.gl.delete_vertex_array(self.vertex_array);
             self.gl.delete_buffer(self.vertices);
-            self.gl.delete_buffer(self.shading_buffer);
-            self.gl.delete_buffer(self.inputs_buffer);
             self.gl.delete_buffer(self.indices_buffer);
             for (_, made) in self.shaded_programs.drain() {
                 if let Ok(made) = made {
@@ -1146,8 +1181,8 @@ impl OpenGlRasterizer {
                     return Err(error.to_string());
                 }
             };
-            let shading_buffer = match gl.create_buffer() {
-                Ok(buffer) => buffer,
+            let inputs_texture = match gl.create_texture() {
+                Ok(texture) => texture,
                 Err(error) => {
                     gl.delete_buffer(vertices);
                     gl.delete_vertex_array(vertex_array);
@@ -1155,22 +1190,19 @@ impl OpenGlRasterizer {
                     return Err(error.to_string());
                 }
             };
-            let inputs_buffer = match gl.create_buffer() {
-                Ok(buffer) => buffer,
-                Err(error) => {
-                    gl.delete_buffer(vertices);
-                    gl.delete_buffer(shading_buffer);
-                    gl.delete_vertex_array(vertex_array);
-                    gl.delete_program(program);
-                    return Err(error.to_string());
-                }
-            };
+            // texel fetches read no filter, but a sampler state every driver
+            // agrees on costs nothing to name once
+            gl.active_texture(glow::TEXTURE4);
+            gl.bind_texture(glow::TEXTURE_2D, Some(inputs_texture));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
             let indices_buffer = match gl.create_buffer() {
                 Ok(buffer) => buffer,
                 Err(error) => {
+                    gl.delete_texture(inputs_texture);
                     gl.delete_buffer(vertices);
-                    gl.delete_buffer(shading_buffer);
-                    gl.delete_buffer(inputs_buffer);
                     gl.delete_vertex_array(vertex_array);
                     gl.delete_program(program);
                     return Err(error.to_string());
@@ -1248,8 +1280,7 @@ impl OpenGlRasterizer {
                 Ok(texture) => texture,
                 Err(error) => {
                     gl.delete_buffer(indices_buffer);
-                    gl.delete_buffer(inputs_buffer);
-                    gl.delete_buffer(shading_buffer);
+                    gl.delete_texture(inputs_texture);
                     gl.delete_buffer(vertices);
                     gl.delete_vertex_array(vertex_array);
                     gl.delete_texture(lookup_tables);
@@ -1320,8 +1351,7 @@ impl OpenGlRasterizer {
                     Ok(made) => made,
                     Err(error) => {
                         gl.delete_buffer(indices_buffer);
-                        gl.delete_buffer(inputs_buffer);
-                        gl.delete_buffer(shading_buffer);
+                        gl.delete_texture(inputs_texture);
                         gl.delete_buffer(vertices);
                         gl.delete_vertex_array(vertex_array);
                         gl.delete_texture(lookup_tables);
@@ -1353,8 +1383,7 @@ impl OpenGlRasterizer {
                 lookup_tables,
                 dummy_texture,
                 shaded_programs: HashMap::new(),
-                shading_buffer,
-                inputs_buffer,
+                inputs_texture,
                 indices_buffer,
                 lut_tables_id: u64::MAX,
                 lut_tables_changed: [u64::MAX; crate::lighting::TABLES],
@@ -1749,7 +1778,7 @@ impl OpenGlRasterizer {
                         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&floats), glow::STREAM_DRAW);
                         gl.draw_arrays(glow::TRIANGLES, 0, (floats.len() / 24) as i32);
                     }
-                    VertexSource::Shaded { program, uniforms, buffer_size, flip, flipped, words, inputs, indices, count, cull } => {
+                    VertexSource::Shaded { program, uniforms, shading, buffer_size, flip, flipped, words, inputs, indices, count, cull } => {
                         let _ = (program, uniforms);
                         if let Some(location) = buffer_size {
                             gl.uniform_2_f32_slice(Some(&location), &[width as f32, height as f32]);
@@ -1757,19 +1786,29 @@ impl OpenGlRasterizer {
                         if let Some(location) = flip {
                             gl.uniform_1_i32(Some(&location), flipped as i32);
                         }
-                        // the vertex stage reads its uniforms and state out of one
-                        // storage block and the input registers out of another
-                        gl.bind_buffer(glow::SHADER_STORAGE_BUFFER, Some(self.shading_buffer));
-                        gl.buffer_data_u8_slice(
-                            glow::SHADER_STORAGE_BUFFER,
-                            bytemuck::cast_slice(&words),
-                            glow::STREAM_DRAW,
+                        // the vertex stage reads its uniforms out of plain uniform
+                        // arrays and the input registers' words out of an unsigned
+                        // integer texture, the kind of upload the pass-through
+                        // program's draws take too: a storage buffer in the vertex
+                        // stage is what Intel's Gen8 GL driver never finishes with
+                        set_shading_uniforms(gl, &shading, &words);
+                        // the words upload in rows of 16384 bytes, 1024 four-word
+                        // texels a row, what the translated stage's fetch counts in
+                        let mut texels = inputs;
+                        texels.resize(texels.len().div_ceil(16384) * 16384, 0);
+                        gl.active_texture(glow::TEXTURE4);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(self.inputs_texture));
+                        gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            glow::RGBA32UI as i32,
+                            1024,
+                            (texels.len() / 16384) as i32,
+                            0,
+                            glow::RGBA_INTEGER,
+                            glow::UNSIGNED_INT,
+                            glow::PixelUnpackData::Slice(Some(&texels)),
                         );
-                        gl.bind_buffer_base(glow::SHADER_STORAGE_BUFFER, 6, Some(self.shading_buffer));
-                        gl.bind_buffer(glow::SHADER_STORAGE_BUFFER, Some(self.inputs_buffer));
-                        gl.buffer_data_u8_slice(glow::SHADER_STORAGE_BUFFER, &inputs, glow::STREAM_DRAW);
-                        gl.bind_buffer_base(glow::SHADER_STORAGE_BUFFER, 7, Some(self.inputs_buffer));
-                        gl.bind_buffer(glow::SHADER_STORAGE_BUFFER, None);
                         // the PICA's volume and winding, which GL clips and culls by
                         gl.enable(glow::CLIP_DISTANCE0);
                         if let Some(front_face) = cull {
@@ -1789,8 +1828,8 @@ impl OpenGlRasterizer {
                         }
                         gl.disable(glow::CLIP_DISTANCE0);
                         gl.disable(glow::CULL_FACE);
-                        gl.bind_buffer_base(glow::SHADER_STORAGE_BUFFER, 6, None);
-                        gl.bind_buffer_base(glow::SHADER_STORAGE_BUFFER, 7, None);
+                        gl.bind_texture(glow::TEXTURE_2D, None);
+                        gl.active_texture(glow::TEXTURE0);
                     }
                 }
                 gl.bind_vertex_array(None);
@@ -1866,9 +1905,9 @@ impl OpenGlRasterizer {
             }
         };
 
-        // the words the Shading block holds: the uniforms, the semantics, the
-        // viewport, and where each input register the program reads finds its
-        // attribute, which is its own place in the input block
+        // the words the vertex stage's uniform arrays fill: the uniforms, the
+        // semantics, the viewport, and where each input register the program
+        // reads finds its words, which is its own place in the input texture
         let unit = shaded.unit;
         let read = unit.inputs_read();
         let mut reads = [0usize; crate::shader::INPUT_REGISTERS];
@@ -1942,6 +1981,7 @@ impl OpenGlRasterizer {
             VertexSource::Shaded {
                 program: made.program,
                 uniforms: made.uniforms.clone(),
+                shading: made.shading.clone(),
                 buffer_size: made.buffer_size,
                 flip: made.flip,
                 flipped: shaded.flip,
@@ -1963,10 +2003,15 @@ impl OpenGlRasterizer {
         unit: &crate::shader::ShaderUnit,
         semantics: [u32; crate::shader::glsl::SEMANTICS],
     ) -> Result<ShadedProgram, String> {
+        // every program compiles once, the first draw that names it, and on a
+        // driver that wedges here the log's last line says which step stuck
+        log::info!("translating and linking a vertex program to shade on the GPU");
+        let started = std::time::Instant::now();
         let glsl = unit
             .translate_gl(&semantics)
             .map_err(|error| format!("the vertex shader would not translate, {error}"))?;
         let program = unsafe { link_program(&self.gl, &glsl, FRAGMENT_SHADER)? };
+        log::info!("the translated program linked in {:?}", started.elapsed());
         unsafe {
             let gl = &self.gl;
             gl.use_program(Some(program));
@@ -1978,9 +2023,14 @@ impl OpenGlRasterizer {
             if let Some(location) = gl.get_uniform_location(program, "lut_image") {
                 gl.uniform_1_i32(Some(&location), 3);
             }
+            // the input registers' words ride unit 4, past the samplers
+            if let Some(location) = gl.get_uniform_location(program, "pica_inputs") {
+                gl.uniform_1_i32(Some(&location), 4);
+            }
             Ok(ShadedProgram {
                 program,
                 uniforms: Uniforms::for_program(gl, program),
+                shading: ShadingUniforms::for_program(gl, program),
                 buffer_size: gl.get_uniform_location(program, "buffer_size"),
                 flip: gl.get_uniform_location(program, "flip"),
             })
@@ -3285,6 +3335,58 @@ unsafe fn delete_surface(gl: &glow::Context, surface: Surface) {
         if let Some(upright) = surface.upright {
             gl.delete_texture(upright.texture);
         }
+    }
+}
+
+/// where each field of the shading words starts, the order the packing in
+/// draw_shaded lays them out in and the vertex stage's uniform arrays fill
+/// from: the float uniforms take the first 96 words, the integer ones 16, then
+/// the bools, two words of padding, the semantics 24, the depth map 4, the
+/// viewport 4 and the input attributes' places 64, and the rest stays zero
+const INTEGER_WORDS: usize = 96;
+const BOOLS_WORD: usize = 112;
+const SEMANTICS_WORDS: usize = 116;
+const DEPTH_MAP_WORDS: usize = 140;
+const VIEWPORT_WORDS: usize = 144;
+const ATTRIBUTE_WORDS: usize = 148;
+
+/// the shading words into a translated vertex stage's uniform arrays, the same
+/// fields the storage block the Vulkan flavor reads holds, in the same order
+unsafe fn set_shading_uniforms(gl: &glow::Context, shading: &ShadingUniforms, words: &[u32]) {
+    unsafe {
+        let floats: Vec<f32> = words[..INTEGER_WORDS]
+            .iter()
+            .map(|&word| f32::from_bits(word))
+            .collect();
+        gl.uniform_4_f32_slice(shading.floats.as_ref(), &floats);
+        let integers: Vec<i32> = words[INTEGER_WORDS..BOOLS_WORD]
+            .iter()
+            .map(|&word| word as i32)
+            .collect();
+        gl.uniform_4_i32_slice(shading.integers.as_ref(), &integers);
+        gl.uniform_1_u32(shading.bools.as_ref(), words[BOOLS_WORD]);
+        gl.uniform_1_u32_slice(shading.semantics.as_ref(), &words[SEMANTICS_WORDS..DEPTH_MAP_WORDS]);
+        let map = [
+            f32::from_bits(words[DEPTH_MAP_WORDS]),
+            f32::from_bits(words[DEPTH_MAP_WORDS + 1]),
+            0.0,
+            0.0,
+        ];
+        gl.uniform_4_f32_slice(shading.depth_map.as_ref(), &map);
+        let viewport: Vec<f32> = words[VIEWPORT_WORDS..ATTRIBUTE_WORDS]
+            .iter()
+            .map(|&word| f32::from_bits(word))
+            .collect();
+        gl.uniform_4_f32_slice(shading.viewport.as_ref(), &viewport);
+        gl.uniform_4_u32_slice(
+            shading.attributes.as_ref(),
+            &words[ATTRIBUTE_WORDS..ATTRIBUTE_WORDS + 16 * 4],
+        );
+        let defaults: Vec<f32> = words[ATTRIBUTE_WORDS + 16 * 4..]
+            .iter()
+            .map(|&word| f32::from_bits(word))
+            .collect();
+        gl.uniform_4_f32_slice(shading.defaults.as_ref(), &defaults);
     }
 }
 

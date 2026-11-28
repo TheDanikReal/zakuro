@@ -768,9 +768,9 @@ out vec4 quaternion;
 out vec3 view;
 "#;
 
-/// what the vertex stage reads besides its program, the same layouts so the
-/// shading stage fills it the same way, and no program buffer. Vulkan names its
-/// descriptor bindings thru a set, GL names them flat
+/// what the Vulkan vertex stage reads besides its program, the same layouts so
+/// the shading stage fills it the same way, and no program buffer
+#[cfg(feature = "vulkan")]
 const SHADING_BLOCK: &str = r#"layout(std430, {SET}binding = 6) readonly buffer Shading {
     vec4 floats[96];
     ivec4 integers[4];
@@ -789,9 +789,49 @@ layout(std430, {SET}binding = 7) readonly buffer Inputs {
 };
 "#;
 
+/// what the OpenGL vertex stage reads besides its program, plain uniforms and
+/// the input registers' words riding an unsigned integer texture: a storage
+/// buffer in the vertex stage is what Intel's Gen8 GL driver never finishes
+/// with — its compiler spins forever on the first program that reads one — so
+/// the GL stage takes the paths every driver has had forever, the uniform
+/// arrays the words fill in the order the block lays them out, and the words
+/// of the input registers riding a texture whose rows are 1024 four-word
+/// texels wide, 4096 words a row
+const SHADING_UNIFORMS_GL: &str = r#"uniform vec4 floats[96];
+uniform ivec4 integers[4];
+uniform uint bools;
+uniform uint semantics[24];
+uniform vec4 depth_map;
+uniform vec4 viewport;
+uniform uvec4 attributes[16];
+uniform vec4 defaults[16];
+
+uniform highp usampler2D pica_inputs;
+"#;
+
+/// how one word of the input registers' bytes comes out on Vulkan, straight
+/// from the storage block
+#[cfg(feature = "vulkan")]
+const INPUT_WORD_VULKAN: &str = r#"uint input_word(uint index) {
+    return vertex_bytes[index];
+}
+
+"#;
+
+/// how one word of the input registers' bytes comes out on OpenGL, out of the
+/// unsigned integer texture, one fetch a word whether it sits in a row's last
+/// texel or not
+const INPUT_WORD_GL: &str = r#"uint input_word(uint index) {
+    uint within = index & 4095u;
+    return texelFetch(pica_inputs, ivec2(int(within >> 2u), int(index >> 12u)))[int(within & 3u)];
+}
+
+"#;
+
 /// the interpreter state and the helpers its math uses, the same layouts so the
 /// shading stage fills them the same way; the vertex index is Vulkan's
-/// gl_VertexIndex or GL's gl_VertexID
+/// gl_VertexIndex or GL's gl_VertexID, and a word of the input registers comes
+/// from input_word, which each flavor provides
 const HELPERS: &str = r#"vec4 temps[16];
 vec4 outputs[16];
 ivec3 address;
@@ -823,16 +863,16 @@ vec4 uniform_at(int index) {
 }
 
 uint byte_at(uint at) {
-    return (vertex_bytes[at >> 2u] >> ((at & 3u) * 8u)) & 0xFFu;
+    return (input_word(at >> 2u) >> ((at & 3u) * 8u)) & 0xFFu;
 }
 
 uint word_at(uint at) {
     uint shift = (at & 3u) * 8u;
-    uint low = vertex_bytes[at >> 2u];
+    uint low = input_word(at >> 2u);
     if (shift == 0u) {
         return low;
     }
-    return (low >> shift) | (vertex_bytes[(at >> 2u) + 1u] << (32u - shift));
+    return (low >> shift) | (input_word((at >> 2u) + 1u) << (32u - shift));
 }
 
 float component(uint at, uint type) {
@@ -879,8 +919,9 @@ vec4 input_register(uint r) {
 #[cfg(feature = "vulkan")]
 fn header() -> String {
     format!(
-        "#version 450\n\n{}{}",
+        "#version 450\n\n{}{}{}",
         SHADING_BLOCK.replace("{SET}", "set = 0, "),
+        INPUT_WORD_VULKAN,
         HELPERS.replace("{VERTEX_INDEX}", "gl_VertexIndex"),
     )
 }
@@ -890,9 +931,10 @@ fn header() -> String {
 /// its rows run from the top
 fn header_gl() -> String {
     format!(
-        "#version 430 core\n\n{}\nuniform vec2 buffer_size;\nuniform int flip;\n\n{}{}",
+        "#version 430 core\n\n{}\nuniform vec2 buffer_size;\nuniform int flip;\n\n{}{}{}",
         OUT_GL,
-        SHADING_BLOCK.replace("{SET}", ""),
+        SHADING_UNIFORMS_GL,
+        INPUT_WORD_GL,
         HELPERS.replace("{VERTEX_INDEX}", "gl_VertexID"),
     )
 }

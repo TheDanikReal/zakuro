@@ -919,7 +919,8 @@ vec4 input_register(uint r) {
 #[cfg(feature = "vulkan")]
 fn header() -> String {
     format!(
-        "#version 450\n\n{}{}{}",
+        "#version 450\n\n{}{}{}{}",
+        OUT,
         SHADING_BLOCK.replace("{SET}", "set = 0, "),
         INPUT_WORD_VULKAN,
         HELPERS.replace("{VERTEX_INDEX}", "gl_VertexIndex"),

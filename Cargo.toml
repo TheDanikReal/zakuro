@@ -53,3 +53,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "unwind"
+# line tables only: the panic hook's backtrace keeps file names and line
+# numbers without carrying the full debug info's size
+debug = "line-tables-only"

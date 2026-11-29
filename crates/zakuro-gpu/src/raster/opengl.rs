@@ -2724,7 +2724,10 @@ impl OpenGlRasterizer {
                             glow::PixelPackData::Slice(Some(bytemuck::cast_slice_mut(&mut values))),
                         );
                         for (i, value) in values.into_iter().enumerate() {
-                            let raw = (value.clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32;
+                            // rounding in f64 keeps the biggest sample's
+                            // 16_777_215.5 from rounding up to 16_777_216, whose
+                            // low three bytes are 00 00 00, a zero depth
+                            let raw = (f64::from(value.clamp(0.0, 1.0)) * 16_777_215.0 + 0.5) as u32;
                             depth_linear[i * 3..i * 3 + 3].copy_from_slice(&raw.to_le_bytes()[..3]);
                         }
                     }
@@ -3859,7 +3862,11 @@ mod tests {
                 (sent[i] as f32 / 16_777_215.0).to_bits(),
                 "sample {i} uploaded as a different float",
             );
-            let back = (f32::from_ne_bytes(*word).clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32;
+            let back = (f64::from(f32::from_ne_bytes(*word).clamp(0.0, 1.0)) * 16_777_215.0 + 0.5) as u32;
+            assert!(
+                back <= 0x00FF_FFFF,
+                "sample {i} rounded past the 24 bit range, which packs back as zero",
+            );
             let off = back.abs_diff(sent[i]);
             assert!(
                 off <= 1,
@@ -3869,14 +3876,17 @@ mod tests {
                 back,
             );
         }
-        // the halfway-friendly samples, powers of two, come back exact
-        for &value in &[0x800000u32, 0x400000, 0x200000, 1, 0x00FF_FFFF - 1] {
+        // the halfway-friendly samples, powers of two, come back exact, the
+        // biggest one too, whose f32 rounding would push it one past the range
+        for &value in &[0x800000u32, 0x400000, 0x200000, 1, 0x00FF_FFFF - 1, 0x00FF_FFFF] {
             let tiled = [(value & 0xFF) as u8, ((value >> 8) & 0xFF) as u8, ((value >> 16) & 0xFF) as u8];
             let linear = depth_to_linear(&tiled, 1, 1, 3);
             assert_eq!(linear.len(), 4, "one D24 sample uploads as a float word");
-            let back =
-                (f32::from_ne_bytes(*linear.as_chunks::<4>().0.first().unwrap()) * 16_777_215.0 + 0.5)
-                    as u32;
+            let back = (
+                f64::from(f32::from_ne_bytes(*linear.as_chunks::<4>().0.first().unwrap()))
+                    * 16_777_215.0
+                    + 0.5
+            ) as u32;
             assert_eq!(back, value, "{value:#x} did not survive the float round trip exactly");
         }
     }

@@ -125,6 +125,7 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         cursor: (0.0, 0.0),
         last_title_update: Instant::now(),
         next_frame: Instant::now(),
+        next_poll: Instant::now(),
         skipped: 0,
         shown: 0,
         spent: Spent::default(),
@@ -179,7 +180,9 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
     app.apply_volume();
 
     let event_loop = EventLoop::new().expect("create an event loop");
-    event_loop.set_control_flow(ControlFlow::Poll);
+    // the loop sleeps between the events it has: a playing game redraws at its
+    // own beat, an idle one only when egui asks or a poll runs, not all day
+    event_loop.set_control_flow(ControlFlow::Wait);
     if let Err(error) = event_loop.run_app(&mut app) {
         eprintln!("zakuro: {error}");
     }
@@ -437,6 +440,8 @@ struct App {
     /// frames run to a schedule instead of one after another,
     /// so a slow one gets made up by the ones after it and the sound (made as the console runs) keeps up
     next_frame: Instant,
+    /// when the polls that keep the shell going run next, w/ no game emulating at its own pace
+    next_poll: Instant,
     /// frames in a row not shown while catching up
     skipped: u32,
     /// frames shown since the title was last updated
@@ -510,6 +515,10 @@ const FRAME_TIME: Duration =
     Duration::from_nanos(zakuro_core::CYCLES_PER_FRAME * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ);
 /// how far behind the schedule may fall b4 it starts over instead of running fast to catch up, after a pause say
 const CATCH_UP_LIMIT: Duration = Duration::from_millis(200);
+/// how long between the turns of the polls while nothing plays: jobs, gamepads,
+/// the library and the menus' notices all run on it, and the interface's redraws
+/// with them, so an idle program wakes ten times a second instead of all day
+const UI_TICK: Duration = Duration::from_millis(100);
 /// frames that may go unshown in a row while catching up
 const MAX_SKIPPED: u32 = 4;
 
@@ -583,10 +592,22 @@ impl ApplicationHandler for App {
             && !self.menus.over_game();
         // a Tab held down keeps repeating over a message too
         let withheld = tab && (in_game || (repeat && self.game.is_some()));
-        let consumed = match (&mut self.gui, &self.window) {
-            (Some(gui), Some(window)) if !withheld => gui.event(window, &event),
-            _ => false,
+        let egui = match (&mut self.gui, &self.window) {
+            (Some(gui), Some(window)) if !withheld => Some(gui.event(window, &event)),
+            _ => None,
         };
+        let consumed = egui.is_some_and(|response| response.consumed);
+        // egui says the event needs the interface drawn: a playing game draws it
+        // w/ its next frame anyway, an idle one takes it now, w/o this the menu
+        // under a click or a hover would wait for the poll's turn
+        if !self.playing()
+            && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::Occluded(_))
+            && egui.is_some_and(|response| response.repaint)
+        {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             // keys let go while another window has the keyboard never come
@@ -624,10 +645,46 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(window) = &self.window {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = &self.window else { return };
+        // a game playing beats at its next frame, redraw and emulate one each;
+        // otherwise the interface draws when egui asks (an animation, or what a
+        // poll turned up) and the polls run at their own tick, so an idle
+        // program redraws at nothing instead of as fast as the loop can spin
+        let due = if self.playing() {
+            self.next_frame
+        } else {
+            // a rolled up window draws nothing, so egui's asks wait for it to
+            // come back, or they'd wake the loop for passes nothing consumes
+            let egui = if self.minimized() {
+                None
+            } else {
+                self.gui.as_ref().and_then(Gui::repaint_at)
+            };
+            match egui {
+                Some(at) => at.min(self.next_poll),
+                None => self.next_poll,
+            }
+        };
+        if Instant::now() >= due {
             window.request_redraw();
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(due));
         }
+    }
+}
+
+impl App {
+    /// is a game running that a redraw should emulate a frame of
+    fn playing(&self) -> bool {
+        self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_none())
+            && !self.paused
+            && !self.menus.over_game()
+    }
+
+    /// the window is rolled up, so nothing it draws would be seen
+    fn minimized(&self) -> bool {
+        self.window.as_ref().is_some_and(|window| window.is_minimized() == Some(true))
     }
 }
 
@@ -1357,8 +1414,7 @@ impl App {
         self.download_play();
 
         // a game waiting on its keyboard waits for the user, not running
-        let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
-        let playing = self.game.is_some() && !self.paused && !self.menus.over_game() && !typing;
+        let playing = self.playing();
         // Tab or a controller's right trigger, or the right stick's click while ZR has the trigger, whichever no console button is on
         let free = |button: gilrs::Button| self.settings.pad.map().iter().all(|&(_, bound)| bound != button);
         let trigger = [gilrs::Button::RightTrigger2, gilrs::Button::RightThumb].into_iter().find(|&button| free(button));
@@ -1384,36 +1440,51 @@ impl App {
             let start = Instant::now();
             self.emulate();
             self.spent.emulating.add(start.elapsed());
-        } else if let Some(audio) = &self.audio {
-            // the sound stops w/ the game, which isn't falling behind
-            audio.hold();
-        }
 
-        self.next_frame += FRAME_TIME;
-        if fast {
-            self.next_frame = match self.options.fast_forward {
-                // n frames in one frame's time, never more than a frame behind
-                Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
-                // nothing to wait for
-                None => Instant::now(),
-            };
-        }
-        // behind the schedule, showing the frame would wait on the display, so it goes unshown, a few at most
-        // a presenter that doesn't wait (mailbox mode) shows them all, a game that couldn't keep up showed a fifth of its frames
-        // fast forward shows them at the console's frame rate, waiting on the display for no more
-        let behind = Instant::now() > self.next_frame;
-        let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
-        let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
-        if unshown {
-            self.skipped += 1;
+            self.next_frame += FRAME_TIME;
+            if fast {
+                self.next_frame = match self.options.fast_forward {
+                    // n frames in one frame's time, never more than a frame behind
+                    Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
+                    // nothing to wait for
+                    None => Instant::now(),
+                };
+            }
+            // behind the schedule, showing the frame would wait on the display, so it goes unshown, a few at most
+            // a presenter that doesn't wait (mailbox mode) shows them all, a game that couldn't keep up showed a fifth of its frames
+            // fast forward shows them at the console's frame rate, waiting on the display for no more
+            let behind = Instant::now() > self.next_frame;
+            let waits = self.backend.as_ref().is_some_and(Backend::waits_for_display);
+            let unshown = if fast { Instant::now() < self.next_shown } else { skips_showing(playing, behind, waits, self.skipped) };
+            if unshown {
+                self.skipped += 1;
+            } else if self.minimized() {
+                // a rolled up window takes no picture, the next one when it's back
+                self.skipped = 0;
+            } else {
+                self.skipped = 0;
+                let start = Instant::now();
+                self.present(event_loop);
+                // the next one a frame later, or right away after falling behind, at the console's rate on average
+                self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
+                self.spent.showing.add(start.elapsed());
+                self.shown += 1;
+            }
+            // the next emulated frame at its own time, the loop woken then
+            let now = Instant::now();
+            if now < self.next_frame {
+                std::thread::sleep(self.next_frame - now);
+            }
         } else {
-            self.skipped = 0;
-            let start = Instant::now();
-            self.present(event_loop);
-            // the next one a frame later, or right away after falling behind, at the console's rate on average
-            self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
-            self.spent.showing.add(start.elapsed());
-            self.shown += 1;
+            if let Some(audio) = &self.audio {
+                // the sound stops w/ the game, which isn't falling behind
+                audio.hold();
+            }
+            // the menus over a paused game and the library draw at the polls'
+            // tick and when egui asks, not at a playing game's pace
+            if !self.minimized() {
+                self.present(event_loop);
+            }
         }
 
         if self.last_title_update.elapsed() >= Duration::from_millis(500) {
@@ -1440,11 +1511,8 @@ impl App {
                 log::warn!("the sound ran dry {underruns} times, the emulation is falling behind");
             }
         }
-
-        let now = Instant::now();
-        if now < self.next_frame {
-            std::thread::sleep(self.next_frame - now);
-        }
+        // the next turn of the polls, what the loop sleeps to while nothing plays
+        self.next_poll = Instant::now() + UI_TICK;
     }
 
     /// runs one frame of the game

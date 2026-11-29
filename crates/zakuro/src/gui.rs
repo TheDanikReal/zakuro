@@ -2,6 +2,7 @@
 
 use egui::epaint::Primitive;
 use egui::{TextureId, ViewportId};
+use std::sync::{Arc, Mutex};
 use winit::event::WindowEvent;
 use winit::window::Window;
 
@@ -10,6 +11,10 @@ use zakuro_gpu::{Overlay, OverlayMesh, OverlayTexture, OverlayVertex};
 pub struct Gui {
     pub ctx: egui::Context,
     state: egui_winit::State,
+    /// the earliest repaint egui asked for that no pass took yet, so the loop
+    /// sleeps until egui wants the next frame instead of redrawing the whole
+    /// interface when nothing on it changed
+    repaint_at: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl Gui {
@@ -24,12 +29,28 @@ impl Gui {
             None,
             Some(8192),
         );
-        Gui { ctx, state }
+        let repaint_at = Arc::new(Mutex::new(None));
+        let asked = repaint_at.clone();
+        // egui says when it wants the next frame, the earliest ask kept, so the
+        // loop can wake for it alone
+        ctx.set_request_repaint_callback(move |info| {
+            let at = std::time::Instant::now() + info.delay;
+            let mut asked = asked.lock().unwrap();
+            if asked.map_or(true, |kept| at < kept) {
+                *asked = Some(at);
+            }
+        });
+        Gui { ctx, state, repaint_at }
     }
 
-    /// hands egui an event, true when it wants it for itself
-    pub fn event(&mut self, window: &Window, event: &WindowEvent) -> bool {
-        self.state.on_window_event(window, event).consumed
+    /// hands egui an event, whether it consumed it and wants the interface drawn for it
+    pub fn event(&mut self, window: &Window, event: &WindowEvent) -> egui_winit::EventResponse {
+        self.state.on_window_event(window, event)
+    }
+
+    /// when egui next wants the interface drawn, none when it asked for nothing
+    pub fn repaint_at(&self) -> Option<std::time::Instant> {
+        *self.repaint_at.lock().unwrap()
     }
 
     /// is egui using the keyboard or the pointer, then the game shouldn't see them
@@ -43,6 +64,9 @@ impl Gui {
 
     /// runs the interface for a frame and returns what to draw
     pub fn frame(&mut self, window: &Window, ui: impl FnMut(&mut egui::Ui)) -> Overlay {
+        // the pass starting now takes the asks b4 it, the ones it makes are for
+        // the pass after it, like egui takes its own pending ones at its start
+        *self.repaint_at.lock().unwrap() = None;
         let input = self.state.take_egui_input(window);
         let mut output = self.ctx.run_ui(input, ui);
         self.state.handle_platform_output(window, output.platform_output);

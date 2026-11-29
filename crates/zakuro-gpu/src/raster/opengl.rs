@@ -2,7 +2,7 @@
 //! texture environment's combiners in one uber-shader
 
 use glow::HasContext;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{ColorTarget, DepthMap, DepthStencil, Screen};
 use crate::{format::morton_offset, GpuMemory};
@@ -1032,6 +1032,11 @@ pub(crate) struct OpenGlRasterizer {
     /// the driver's compiled programs kept between runs, so the second time a
     /// game starts it loads them instead of compiling them again
     program_cache: ProgramCache,
+    /// the driver's compiles running on another thread, none when no context
+    /// factory came along, every compile then staying on the calling thread
+    compile_worker: Option<CompileWorker>,
+    /// the programs handed to the worker whose compile has not landed yet
+    compiling: HashSet<ShadedKey>,
     /// the texture the input registers' words upload into, which the vertex
     /// stage reads its inputs out of
     inputs_texture: glow::Texture,
@@ -1041,6 +1046,14 @@ pub(crate) struct OpenGlRasterizer {
 
 /// what one compiled vertex program goes by
 type ShadedKey = (u64, u32, [u32; crate::shader::glsl::SEMANTICS]);
+
+/// what a shaded draw's program goes by, for the compile states to sit under
+pub(super) fn shaded_key(
+    unit: &crate::shader::ShaderUnit,
+    semantics: [u32; crate::shader::glsl::SEMANTICS],
+) -> ShadedKey {
+    (unit.fingerprint(), unit.entry_point, semantics)
+}
 
 /// a vertex stage for one translated program: the linked program and where its
 /// uniforms sit, plus the two per-draw values the fragment stage cannot know
@@ -1093,6 +1106,11 @@ impl Drop for OpenGlRasterizer {
     /// that made them; dropping the program releases the driver's (and the
     /// software rasterizer's) compiled artifacts, which pile up otherwise
     fn drop(&mut self) {
+        // the worker winds down when it can, a compile stuck in the driver
+        // holds its thread till the driver lets it go
+        if let Some(worker) = &self.compile_worker {
+            worker.stop();
+        }
         for (_, surface) in self.surfaces.drain() {
             unsafe {
                 delete_surface(&self.gl, surface);
@@ -1164,7 +1182,21 @@ struct Upright {
 }
 
 impl OpenGlRasterizer {
+    /// the rasterizer w/ no compile worker, what the tests make; the shell's
+    /// path goes thru with_compile_context
+    #[cfg(test)]
     pub(crate) unsafe fn new(context: crate::SharedOpenGlContext) -> Result<Self, String> {
+        unsafe { Self::with_compile_context(context, None) }
+    }
+
+    /// the rasterizer, w/ a factory for the compile worker's context: the worker
+    /// makes a context of its own on the same driver, so the driver's compile of
+    /// a vertex program runs on another thread and a slow one never stops the
+    /// draws. None keeps every compile on the calling thread
+    pub(crate) unsafe fn with_compile_context(
+        context: crate::SharedOpenGlContext,
+        compile_context: Option<CompileContextFactory>,
+    ) -> Result<Self, String> {
         let gl = context.0;
         let version = unsafe { gl.get_parameter_string(glow::VERSION) };
         if !version_at_least(&version, 4, 3) {
@@ -1185,6 +1217,7 @@ impl OpenGlRasterizer {
             };
             log::info!("the fragment stage compiled in {:?}", since.elapsed());
             let program_cache = ProgramCache::open();
+            let compile_worker = compile_context.map(|factory| CompileWorker::start(factory, program_cache.dir.clone()));
             let key = program_cache_key(VERTEX_SHADER, FRAGMENT_SHADER, &gl);
             let program = match program_cache.load(&gl, key) {
                 Some(program) => program,
@@ -1426,8 +1459,26 @@ impl OpenGlRasterizer {
                 last_lighting: None,
                 last_fog: None,
                 program_cache,
+                compile_worker,
+                compiling: HashSet::new(),
             })
         }
+    }
+
+    /// is the GL ready to shade a draw of this program itself, its compile
+    /// still running on the worker meaning the draw shades on the CPU instead
+    pub(super) fn shaded_ready(&mut self, key: &ShadedKey) -> bool {
+        if let Some(worker) = &self.compile_worker {
+            for (done, outcome) in worker.drain() {
+                self.compiling.remove(&done);
+                // a compile that failed keeps its reason, the draws naming it
+                // say so and shade on the CPU like they do for any other miss
+                if let Err(error) = outcome {
+                    self.shaded_programs.entry(done).or_insert(Err(error));
+                }
+            }
+        }
+        !self.compiling.contains(key)
     }
 
     /// everything a draw runs once its vertices are ready: the surface, the
@@ -1930,16 +1981,20 @@ impl OpenGlRasterizer {
         }
         // the program, compiled once per fingerprint, entry point and semantics,
         // or the reason it cannot run, which puts the draw back on the CPU
-        let key: ShadedKey = (
-            shaded.unit.fingerprint(),
-            shaded.unit.entry_point,
-            shaded.semantics,
-        );
+        let key = shaded_key(shaded.unit, shaded.semantics);
         let made = match self.shaded_programs.get(&key) {
             Some(Ok(made)) => made,
             Some(Err(error)) => return Err(error.clone()),
             None => {
-                let made_program = unsafe { self.compile_shaded_program(shaded.unit, shaded.semantics) };
+                let made_program = unsafe { self.compile_shaded_program(key, shaded.unit, shaded.semantics) };
+                // a compile handed to the worker is remembered as running, not
+                // as failed, so the next draw waits for it instead of retrying
+                if self.compiling.contains(&key) {
+                    return Err(match made_program {
+                        Ok(_) => unreachable!("a handed compile does not finish here"),
+                        Err(error) => error,
+                    });
+                }
                 self.shaded_programs.insert(key, made_program);
                 match self.shaded_programs.get(&key).expect("just inserted") {
                     Ok(made) => made,
@@ -2043,6 +2098,7 @@ impl OpenGlRasterizer {
     /// units and the two per-draw uniforms found
     unsafe fn compile_shaded_program(
         &mut self,
+        key: ShadedKey,
         unit: &crate::shader::ShaderUnit,
         semantics: [u32; crate::shader::glsl::SEMANTICS],
     ) -> Result<ShadedProgram, String> {
@@ -2060,16 +2116,35 @@ impl OpenGlRasterizer {
         let gl = &self.gl;
         // the program's sources and this driver name its binary, so a second
         // run loads it whole instead of compiling it again
-        let key = program_cache_key(&glsl, FRAGMENT_SHADER, gl);
-        let program = match self.program_cache.load(gl, key) {
+        let cache_key = program_cache_key(&glsl, FRAGMENT_SHADER, gl);
+        let program = match self.program_cache.load(gl, cache_key) {
             Some(program) => {
                 log::info!("the translated program loaded from the cache, {:?}", started.elapsed());
                 program
             }
             None => {
+                // the worker compiles on its own thread when there is one, the
+                // draws of the program shading on the CPU meanwhile, and the
+                // binary it keeps loading whole on a later draw
+                if let Some(worker) = &self.compile_worker {
+                    let handed = worker.dispatch(CompileJob {
+                        key,
+                        cache_key,
+                        vertex_source: glsl.clone(),
+                        words: unit.program.clone(),
+                    });
+                    if handed {
+                        self.compiling.insert(key);
+                        return Err("its program compiles in the background".to_owned());
+                    }
+                }
                 let program = unsafe { link_program_with(gl, &glsl, self.fragment_shader)? };
-                self.program_cache.keep(gl, key, program);
-                log::info!("the translated program linked in {:?}", started.elapsed());
+                let kept = self.program_cache.keep(gl, cache_key, program);
+                log::info!(
+                    "the translated program linked in {:?}, {}",
+                    started.elapsed(),
+                    if kept { "and kept" } else { "but not kept" }
+                );
                 program
             }
         };
@@ -3590,6 +3665,241 @@ unsafe fn link_program_with(
     }
 }
 
+/// makes an OpenGL context for the compile worker's thread, on the same driver
+/// the draws run on; the shell builds one out of its own display when it can
+/// and hands a clone of it along, the worker calls it once on its own thread
+#[derive(Clone)]
+pub struct CompileContextFactory(
+    pub std::sync::Arc<dyn Fn() -> Result<std::sync::Arc<glow::Context>, String> + Send + Sync>,
+);
+
+impl std::fmt::Debug for CompileContextFactory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a compile context factory")
+    }
+}
+
+/// a glow context from a name to pointer loader, what the shell's factory hands back
+pub fn context_from_loader(
+    loader: impl FnMut(&str) -> *const std::ffi::c_void,
+) -> std::sync::Arc<glow::Context> {
+    std::sync::Arc::new(unsafe { glow::Context::from_loader_function(loader) })
+}
+
+/// one translated vertex program for the worker, w/ the words it came from for
+/// a slow compile's dump
+struct CompileJob {
+    /// the program's own key, for the outcome to come back by
+    key: ShadedKey,
+    /// the cache key the kept binary goes by
+    cache_key: u64,
+    /// the translated vertex stage, the driver's compile runs on this
+    vertex_source: String,
+    /// the program's words, dumped next to the sources when the driver takes
+    /// its time, so a report can say what wedged it
+    words: Box<[u32; crate::shader::PROGRAM_SIZE]>,
+}
+
+/// the driver's compiles running on another thread, so a driver that takes
+/// minutes on one program never stops the draws: while a program compiles, its
+/// draws shade on the CPU, and the binary the worker keeps loads whole on a
+/// later draw, this run or the next
+struct CompileWorker {
+    shared: std::sync::Arc<WorkerShared>,
+}
+
+/// what the worker's thread and the draws share
+struct WorkerShared {
+    /// the programs waiting for their compile
+    queue: std::sync::Mutex<std::collections::VecDeque<CompileJob>>,
+    /// wakes the thread when a job lands or the worker is let go
+    signal: std::sync::Condvar,
+    /// the compiles finished since the last drain, success or failure
+    done: std::sync::Mutex<Vec<(ShadedKey, Result<(), String>)>>,
+    /// why no worker could start, when the factory failed on the thread
+    broken: std::sync::Mutex<Option<String>>,
+    /// the rasterizer is gone, the thread winds down when it can
+    stopping: std::sync::atomic::AtomicBool,
+}
+
+impl CompileWorker {
+    /// the worker and its thread, whose context the factory makes there
+    fn start(factory: CompileContextFactory, cache_dir: Option<std::path::PathBuf>) -> Self {
+        let shared = std::sync::Arc::new(WorkerShared {
+            queue: std::sync::Mutex::new(Default::default()),
+            signal: std::sync::Condvar::new(),
+            done: std::sync::Mutex::new(Vec::new()),
+            broken: std::sync::Mutex::new(None),
+            stopping: std::sync::atomic::AtomicBool::new(false),
+        });
+        let thread_shared = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("zakuro gl compiles".into())
+            .spawn(move || worker_loop(thread_shared, factory, cache_dir));
+        if thread.is_err() {
+            // no thread, no worker: the factory's context would never be made,
+            // so every compile stays on the calling thread
+            *shared.broken.lock().unwrap() = Some("the compile thread could not start".to_owned());
+        }
+        Self { shared }
+    }
+
+    /// hands a program to the thread, false when no worker can take it and the
+    /// compile belongs on the calling thread
+    fn dispatch(&self, job: CompileJob) -> bool {
+        if self.shared.broken.lock().unwrap().is_some() {
+            return false;
+        }
+        self.shared.queue.lock().unwrap().push_back(job);
+        self.shared.signal.notify_one();
+        true
+    }
+
+    /// the compiles finished since the last drain
+    fn drain(&self) -> Vec<(ShadedKey, Result<(), String>)> {
+        std::mem::take(&mut *self.shared.done.lock().unwrap())
+    }
+
+    /// winds the thread down when it can, a compile stuck in the driver
+    /// holding its thread till the driver lets it go
+    fn stop(&self) {
+        self.shared.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.shared.signal.notify_all();
+    }
+}
+
+/// the worker's thread: a context of its own on the same driver, then the
+/// queued programs one after another, each compiled whole w/ the outcome left
+/// for the draws to pick up
+fn worker_loop(
+    shared: std::sync::Arc<WorkerShared>,
+    factory: CompileContextFactory,
+    cache_dir: Option<std::path::PathBuf>,
+) {
+    // the context is made here, on this thread, where it stays current
+    let gl = match (factory.0)() {
+        Ok(gl) => gl,
+        Err(error) => {
+            *shared.broken.lock().unwrap() = Some(error.clone());
+            // nothing can compile now, so the queued programs fail w/ the
+            // reason and their draws keep to the CPU like any other miss
+            let mut done = shared.done.lock().unwrap();
+            let mut queue = shared.queue.lock().unwrap();
+            for job in queue.drain(..) {
+                done.push((job.key, Err(format!("the compile context would not start, {error}"))));
+            }
+            return;
+        }
+    };
+    loop {
+        let job = {
+            let mut queue = shared.queue.lock().unwrap();
+            loop {
+                if shared.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(job) = queue.pop_front() {
+                    break job;
+                }
+                queue = shared.signal.wait(queue).unwrap();
+            }
+        };
+        let key = job.key;
+        let outcome = unsafe { compile_off_thread(&gl, &job, cache_dir.as_deref()) };
+        shared.done.lock().unwrap().push((key, outcome));
+        if shared.stopping.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+    }
+}
+
+/// one program compiled whole on the worker's context, its binary kept for the
+/// draws to load, w/ a slow driver logged while it works and the sources kept
+/// once, so a report can say what took so long
+unsafe fn compile_off_thread(
+    gl: &glow::Context,
+    job: &CompileJob,
+    cache_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let still = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let started = std::time::Instant::now();
+    let watcher = {
+        let still = still.clone();
+        let source = job.vertex_source.clone();
+        let words = job.words.clone();
+        let cache_key = job.cache_key;
+        let cache_dir = cache_dir.map(std::path::Path::to_path_buf);
+        std::thread::spawn(move || {
+            let mut wait = std::time::Duration::from_secs(10);
+            let mut dumped = false;
+            loop {
+                std::thread::sleep(wait);
+                if !still.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                log::info!("the driver is still compiling a vertex program, {:?} so far", started.elapsed());
+                if !dumped {
+                    dumped = true;
+                    if let Some(dir) = &cache_dir {
+                        if std::fs::create_dir_all(dir).is_ok() {
+                            let _ = std::fs::write(dir.join(format!("{cache_key:016x}.glsl")), &source);
+                            let bytes: &[u8] = bytemuck::cast_slice(&words[..]);
+                            let _ = std::fs::write(dir.join(format!("{cache_key:016x}.words")), bytes);
+                        }
+                    }
+                }
+                wait = (wait * 2).min(std::time::Duration::from_secs(60));
+            }
+        })
+    };
+    let outcome = unsafe { compile_program_whole(gl, job, cache_dir) };
+    still.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = watcher.join();
+    outcome
+}
+
+/// the worker's own copy of both stages, linked whole; the program itself is
+/// let go of here, the binary it kept is what the draws load
+unsafe fn compile_program_whole(
+    gl: &glow::Context,
+    job: &CompileJob,
+    cache_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    unsafe {
+        let program = gl.create_program().map_err(|error| error.to_string())?;
+        let result = (|| {
+            let vertex = compile_stage(gl, glow::VERTEX_SHADER, &job.vertex_source)?;
+            let fragment = match compile_stage(gl, glow::FRAGMENT_SHADER, FRAGMENT_SHADER) {
+                Ok(fragment) => fragment,
+                Err(error) => {
+                    gl.delete_shader(vertex);
+                    return Err(error);
+                }
+            };
+            let linked = link_compiled(gl, program, vertex, fragment, &job.vertex_source, FRAGMENT_SHADER);
+            gl.detach_shader(program, vertex);
+            gl.delete_shader(vertex);
+            gl.detach_shader(program, fragment);
+            gl.delete_shader(fragment);
+            linked?;
+            // a binary the driver would not give cannot be loaded later, so
+            // the outcome says so and the program keeps to the CPU instead of
+            // every run compiling it again for nothing
+            let cache = ProgramCache { dir: cache_dir.map(std::path::Path::to_path_buf) };
+            if !cache.keep(gl, job.cache_key, program) {
+                return Err("the driver would not give the program's binary, so it cannot be kept".to_owned());
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            gl.delete_program(program);
+            return Err(error);
+        }
+        gl.delete_program(program);
+        Ok(())
+    }
+}
+
 /// what a compiled program goes by between runs: its two sources and the
 /// driver that compiled them, so a driver's update compiles everything again
 /// instead of loading what it cannot read
@@ -3623,10 +3933,10 @@ struct ProgramCache {
 
 impl ProgramCache {
     /// the directory the programs are kept in, none when there is nowhere to
-    /// keep them or the tests are running
+    /// keep them or the tests are running, save a test's own choice
     fn open() -> Self {
         if cfg!(test) {
-            return Self { dir: None };
+            return Self { dir: std::env::var_os("ZAKURO_GL_PROGRAMS").map(std::path::PathBuf::from) };
         }
         let var = |name: &str| {
             std::env::var_os(name).filter(|value| !value.is_empty()).map(std::path::PathBuf::from)
@@ -3669,22 +3979,29 @@ impl ProgramCache {
         Some(program)
     }
 
-    /// the linked program's binary onto disk, what the next run loads
-    unsafe fn keep(&self, gl: &glow::Context, key: u64, program: glow::Program) {
-        let Some(dir) = &self.dir else { return };
+    /// the linked program's binary onto disk, what the next run loads; whether
+    /// it was kept, which a compile that runs to be kept again wants to know
+    unsafe fn keep(&self, gl: &glow::Context, key: u64, program: glow::Program) -> bool {
+        let Some(dir) = &self.dir else { return false };
         let binary = unsafe { gl.get_program_binary(program) };
-        let Some(binary) = binary else { return };
+        let Some(binary) = binary else { return false };
         if binary.buffer.is_empty() {
-            return;
+            return false;
         }
         if let Err(error) = std::fs::create_dir_all(dir) {
             log::info!("the compiled programs of this driver cannot be kept, {error}");
-            return;
+            return false;
         }
         let path = dir.join(format!("{key:016x}.bin"));
         match std::fs::write(&path, program_file_bytes(&binary)) {
-            Ok(()) => log::info!("the compiled program kept at {}", path.display()),
-            Err(error) => log::info!("the compiled program could not be kept, {error}"),
+            Ok(()) => {
+                log::info!("the compiled program kept at {}", path.display());
+                true
+            }
+            Err(error) => {
+                log::info!("the compiled program could not be kept, {error}");
+                false
+            }
         }
     }
 }

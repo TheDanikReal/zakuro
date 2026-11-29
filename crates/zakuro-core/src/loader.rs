@@ -195,7 +195,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     let mut on_gpu = false;
     if system.config.hardware_renderer {
         let renderer = match system.config.open_gl_context.clone() {
-            Some(context) => system.gpu.enable_opengl_renderer(context),
+            Some(context) => system.gpu.enable_opengl_renderer(context, system.config.compile_context.clone()),
             None => system.gpu.enable_hardware_renderer(system.config.resolution, system.config.device.clone(), Some(title.program_id())),
         };
         match renderer {

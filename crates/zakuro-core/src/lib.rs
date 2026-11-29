@@ -66,6 +66,10 @@ pub struct Config {
     pub device: Option<std::sync::Arc<zakuro_gpu::SharedDevice>>,
     /// the current OpenGL context, for the MVP rasterizer when OpenGL presents the window
     pub open_gl_context: Option<zakuro_gpu::SharedOpenGlContext>,
+    /// makes the compile worker an OpenGL context of its own on another thread,
+    /// so a driver that takes minutes compiling a vertex program never stops
+    /// the draws
+    pub compile_context: Option<zakuro_gpu::CompileContextFactory>,
     /// console clock start in millis since 1900, host time when none, a fixed one makes runs repeat exactly
     pub clock: Option<u64>,
     /// draw a picture between every two for titles drawing every other refresh (see System::pace)
@@ -103,6 +107,7 @@ impl Default for Config {
             resolution: 1,
             device: None,
             open_gl_context: None,
+            compile_context: None,
             clock: None,
             interpolate: false,
             username: "Zakuro".into(),

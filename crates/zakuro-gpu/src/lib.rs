@@ -23,6 +23,11 @@ pub mod texture;
 
 use format::ColorFormat;
 pub use interpolation::Matches;
+
+/// the compile worker's context factory, what the shell hands
+/// enable_opengl_renderer so a slow driver compile never stops the draws
+#[cfg(feature = "opengl")]
+pub use raster::opengl::{CompileContextFactory, context_from_loader};
 use registers::*;
 pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
 pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
@@ -722,9 +727,16 @@ impl Gpu {
     }
 
     /// uses OpenGL for the supported untextured, vertex-colored rasterization path
+    /// compile_context makes the compile worker its own context on another
+    /// thread, so a driver that takes minutes compiling a vertex program never
+    /// stops the emulation; none keeps every compile on the calling thread
     #[cfg(feature = "opengl")]
-    pub fn enable_opengl_renderer(&mut self, context: SharedOpenGlContext) -> Result<String, String> {
-        let renderer = unsafe { raster::opengl::OpenGlRasterizer::new(context)? };
+    pub fn enable_opengl_renderer(
+        &mut self,
+        context: SharedOpenGlContext,
+        compile_context: Option<raster::opengl::CompileContextFactory>,
+    ) -> Result<String, String> {
+        let renderer = unsafe { raster::opengl::OpenGlRasterizer::with_compile_context(context, compile_context)? };
         self.resources.opengl = Some(renderer);
         Ok("OpenGL 4.3 at 1x, shown straight from the GPU".to_owned())
     }

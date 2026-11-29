@@ -3275,8 +3275,7 @@ fn gpu_with_draw(
     let mut gpu = Gpu::new();
     if attach_opengl {
         let context = SharedOpenGlContext(shared_opengl()?);
-        gpu.enable_opengl_renderer(context)
-            .expect("the context works");
+        gpu.enable_opengl_renderer(context, None).expect("the context works");
     }
     // the vertex shader: position from v0, color from v1
     const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
@@ -3488,6 +3487,151 @@ fn opengl_vertex_shaders_match_the_cpu() {
     // sides, and the scaled-away corner stays unwritten
     assert_eq!(image(&gl)[4 * BUFFER as usize + 4][0], 31, "the covered pixel is not lit");
     assert_eq!(image(&gl)[15 * BUFFER as usize + 15][0], 0, "the scaled-away corner drew");
+}
+
+/// the OpenGL resources, w/ the compile worker running on a context of its own
+fn opengl_resources_with_worker() -> Option<Resources> {
+    let context = SharedOpenGlContext(shared_opengl()?);
+    let factory = opengl::CompileContextFactory(std::sync::Arc::new(|| {
+        // the worker's own context, another one on this driver made on its thread
+        shared_opengl().ok_or_else(|| "no second OpenGL context to compile on".to_owned())
+    }));
+    let renderer = unsafe { opengl::OpenGlRasterizer::with_compile_context(context, Some(factory)) };
+    match renderer {
+        Ok(renderer) => Some(Resources { opengl: Some(renderer), ..Default::default() }),
+        Err(error) => panic!("the OpenGL rasterizer could not start: {error}"),
+    }
+}
+
+/// a vertex program compiling on the worker's thread: the first draw shades on
+/// the CPU w/ the same pixels, the program's binary lands in the cache, and a
+/// later draw runs on it, shading on the GPU
+#[test]
+fn the_background_compile_lands_behind_the_draws() {
+    if shared_opengl().is_none() {
+        return;
+    }
+    let cache = std::env::temp_dir().join(format!("zakuro-gl-programs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    std::env::set_var("ZAKURO_GL_PROGRAMS", &cache);
+    let Some(mut resources) = opengl_resources_with_worker() else {
+        return;
+    };
+    let mut registers = registers(0);
+    const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
+    let mut unit = ShaderUnit::new();
+    unit.descriptors[0] = 0xF | IDENTITY;
+    // a temp = v1 * c1, o1 = temp + c2, o0 = v0 * c0, end: the same program the
+    // inline compile's test uses, whose math the CPU run knows too
+    let mul = |destination: u32, wide: u32, narrow: u32| (0x08 << 26) | (destination << 21) | (wide << 12) | (narrow << 7);
+    let add = |destination: u32, wide: u32, narrow: u32| (0x00 << 26) | (destination << 21) | (wide << 12) | (narrow << 7);
+    unit.program[..4].copy_from_slice(&[
+        mul(0x10, 0x21, 0x01),
+        add(0x01, 0x22, 0x10),
+        mul(0x00, 0x20, 0x00),
+        0x22 << 26,
+    ]);
+    unit.float_uniforms[0] = [0.75, 0.75, 0.75, 1.0];
+    unit.float_uniforms[1] = [1.0, 0.5, 0.25, 0.125];
+    unit.float_uniforms[2] = [0.25, 0.25, 0.25, 0.0];
+    unit.prepare();
+
+    registers[REG_SHADER_OUTPUT_TOTAL] = 2;
+    registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+    registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A_0908;
+    registers[REG_VS_OUTPUT_MASK] = 0b11;
+
+    let inputs: Vec<[Vec4; INPUT_REGISTERS]> = [
+        ([-1.0, -1.0], [1.0, 0.0, 0.0, 1.0]),
+        ([3.0, -1.0], [0.0, 1.0, 0.0, 1.0]),
+        ([-1.0, 3.0], [0.0, 0.0, 1.0, 1.0]),
+    ]
+    .into_iter()
+    .map(|([x, y], color)| {
+        let mut input = [shader::ZERO; INPUT_REGISTERS];
+        input[0] = [x, y, -0.5, 1.0];
+        input[1] = color;
+        input
+    })
+    .collect();
+
+    // the shaded vertices, whose placed triangles bound the comparisons, the
+    // program scaling the position by c0 and mixing the color by c1 and c2
+    let placed = placed_triangles(
+        &registers,
+        &inputs
+            .iter()
+            .map(|input| Vertex {
+                clip: [
+                    input[0][0] * 0.75,
+                    input[0][1] * 0.75,
+                    input[0][2] * 0.75,
+                    input[0][3],
+                ],
+                color: std::array::from_fn(|i| {
+                    input[1][i] * unit.float_uniforms[1][i] + unit.float_uniforms[2][i]
+                }),
+                texcoords: [[0.0; 2]; 3],
+                quaternion: [0.0; 4],
+                view: [0.0; 3],
+                texcoord0_w: 1.0,
+            })
+            .collect::<Vec<_>>(),
+    );
+
+    let mut cpu = CountingMemory::zeroed(0x1_0000);
+    let mut gl = CountingMemory::zeroed(0x1_0000);
+    rasterize_unshaded(&registers, &mut cpu, &mut Resources::default(), &unit, &unit, &inputs);
+    // the first draw hands the program to the worker and shades on the CPU
+    rasterize_unshaded(&registers, &mut gl, &mut resources, &unit, &unit, &inputs);
+    let renderer = resources.opengl.as_ref().expect("the OpenGL renderer is up");
+    assert!(
+        !renderer.shades_on_the_gpu(),
+        "the program compiled on the spot instead of behind the draws",
+    );
+    resolve(&mut resources, &mut gl, 0);
+    assert_images_close(&cpu, &gl, &placed, 1, "the CPU shaded draw while the compile ran");
+
+    // the worker compiles, its binary lands in the cache, and a draw of the
+    // program loads it whole and shades on the GPU
+    let landed = (0..600).any(|_| {
+        rasterize_unshaded(&registers, &mut gl, &mut resources, &unit, &unit, &inputs);
+        let up = resources.opengl.as_ref().expect("the OpenGL renderer is up").shades_on_the_gpu();
+        if !up {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        up
+    });
+    assert!(landed, "the background compile never landed");
+    assert!(
+        std::fs::read_dir(&cache).is_ok_and(|entries| {
+            entries.filter_map(Result::ok).any(|entry| entry.path().extension().is_some_and(|name| name == "bin"))
+        }),
+        "the worker kept no binary",
+    );
+    // and the GPU shaded draw still matches the CPU's pixels
+    resolve(&mut resources, &mut gl, 0);
+    assert_eq!(
+        image(&gl)[4 * BUFFER as usize + 4][0],
+        31,
+        "the covered pixel is not lit after the compile landed",
+    );
+
+    // a second rasterizer over the same cache loads the program whole without
+    // compiling, the cache being the whole point on a driver that takes minutes
+    let Some(mut again) = opengl_resources_with_worker() else { return };
+    let mut gl_again = CountingMemory::zeroed(0x1_0000);
+    rasterize_unshaded(&registers, &mut gl_again, &mut again, &unit, &unit, &inputs);
+    let renderer = again.opengl.as_ref().expect("the OpenGL renderer is up");
+    assert!(renderer.shades_on_the_gpu(), "the kept binary did not load on the next run");
+    resolve(&mut again, &mut gl_again, 0);
+    assert_eq!(
+        image(&gl_again)[4 * BUFFER as usize + 4][0],
+        31,
+        "the loaded program's draw is not lit",
+    );
+    let _ = std::fs::remove_dir_all(&cache);
+    std::env::remove_var("ZAKURO_GL_PROGRAMS");
 }
 
 /// a draw with a geometry shader after its vertex shader prepares on the CPU

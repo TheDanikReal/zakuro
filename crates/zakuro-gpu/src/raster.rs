@@ -3336,20 +3336,26 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
                         tables: state.tables,
                         fog: state.fog.as_ref(),
                     };
-                    match resources.opengl.as_mut().unwrap().draw_shaded(
-                        memory,
-                        &state.target,
-                        state.depth_stencil.as_ref(),
-                        state.depth_map,
-                        &output,
-                        &texture_setup,
-                        &fragment,
-                        &shaded,
-                    ) {
-                        Ok(triangles) => return Some(triangles),
-                        Err(error) => log::error!(
-                            "the OpenGL rasterizer could not shade the vertices, {error}, shading on the CPU"
-                        ),
+                    let gl = resources.opengl.as_mut().unwrap();
+                    // a program still compiling on the worker keeps its draws
+                    // off the GL path quietly, they shade on the CPU meanwhile,
+                    // and a later draw runs on the program the worker kept
+                    if gl.shaded_ready(&opengl::shaded_key(shaded.unit, semantics)) {
+                        match gl.draw_shaded(
+                            memory,
+                            &state.target,
+                            state.depth_stencil.as_ref(),
+                            state.depth_map,
+                            &output,
+                            &texture_setup,
+                            &fragment,
+                            &shaded,
+                        ) {
+                            Ok(triangles) => return Some(triangles),
+                            Err(error) => log::error!(
+                                "the OpenGL rasterizer could not shade the vertices, {error}, shading on the CPU"
+                            ),
+                        }
                     }
                 }
             }

@@ -272,7 +272,7 @@ fn paint_test_pattern(config: Config) -> System {
     let mut system = System::new(config);
     if system.config.hardware_renderer {
         let renderer = match system.config.open_gl_context.clone() {
-            Some(context) => system.gpu.enable_opengl_renderer(context),
+            Some(context) => system.gpu.enable_opengl_renderer(context, system.config.compile_context.clone()),
             None => system.gpu.enable_hardware_renderer(system.config.resolution, system.config.device.clone(), None),
         };
         match renderer {
@@ -715,6 +715,7 @@ impl App {
             resolution: settings.resolution,
             device: self.backend.as_ref().and_then(Backend::shared_device),
             open_gl_context: self.backend.as_ref().and_then(Backend::shared_opengl_context),
+            compile_context: self.backend.as_ref().and_then(Backend::compile_context),
             username: self.nickname(),
             console_id: settings.console_id,
             slider_3d: settings.slider_3d(),

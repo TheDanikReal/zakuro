@@ -3468,13 +3468,15 @@ fn opengl_vertex_shaders_match_the_cpu() {
     rasterize_unshaded(&registers, &mut cpu, &mut Resources::default(), &unit, &unit, &inputs);
     rasterize_unshaded(&registers, &mut gl, &mut resources, &unit, &unit, &inputs);
     // the draw reached the GL's vertex stage at all: a silent fallback to the
-    // CPU would make the comparison prove nothing
+    // CPU would make the comparison prove nothing, and so would a dirty
+    // surface alone, which a fallback's placed draw also leaves
+    let renderer = resources.opengl.as_ref().expect("the OpenGL renderer is up");
+    assert!(
+        renderer.shades_on_the_gpu(),
+        "the vertex shader never linked on the GPU, the draw shaded on the CPU",
+    );
     assert_eq!(
-        resources
-            .opengl
-            .as_ref()
-            .and_then(|renderer| renderer.surface_dirty(COLOR))
-            .map(|dirty| dirty as u32),
+        renderer.surface_dirty(COLOR).map(|dirty| dirty as u32),
         Some(1),
         "the shaded draw did not submit to OpenGL",
     );

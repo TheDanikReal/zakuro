@@ -1809,8 +1809,11 @@ impl OpenGlRasterizer {
                             glow::UNSIGNED_INT,
                             glow::PixelUnpackData::Slice(Some(&texels)),
                         );
-                        // the PICA's volume and winding, which GL clips and culls by
-                        gl.enable(glow::CLIP_DISTANCE0);
+                        // the winding, which GL culls by: no clip distance here, the
+                        // translated stage writes none (a vertex stage writing one
+                        // refuses to link on Intel), GL's own clip keeps z past -w
+                        // and the fragment's discard cuts the near side, so enabling
+                        // one would clip against an unwritten value
                         if let Some(front_face) = cull {
                             gl.enable(glow::CULL_FACE);
                             gl.front_face(front_face);
@@ -1826,7 +1829,6 @@ impl OpenGlRasterizer {
                                 gl.draw_arrays(glow::TRIANGLES, 0, count as i32);
                             }
                         }
-                        gl.disable(glow::CLIP_DISTANCE0);
                         gl.disable(glow::CULL_FACE);
                         gl.bind_texture(glow::TEXTURE_2D, None);
                         gl.active_texture(glow::TEXTURE0);
@@ -1852,9 +1854,14 @@ impl OpenGlRasterizer {
         surface.initialized = true;
         surface.dirty = true;
         surface.depth_dirty |= depth.is_some_and(|d| d.write_depth || d.write_stencil);
-        self.last_tev = Some(textures.tev);
-        self.last_lighting = lighting_words;
-        self.last_fog = fog_state;
+        // only the placed program's draws say what its uniforms hold: a shaded
+        // draw's combiners, lighting and fog went to its own linked program, so
+        // recording them here would make the next placed draw skip its updates
+        if !own_program {
+            self.last_tev = Some(textures.tev);
+            self.last_lighting = lighting_words;
+            self.last_fog = fog_state;
+        }
         memory.guard(target.addr, width * height * bytes_per_pixel);
         memory.guard_writes(target.addr, width * height * bytes_per_pixel);
         if let Some(depth) = depth {
@@ -2555,6 +2562,14 @@ impl OpenGlRasterizer {
             .iter()
             .find(|(key, _)| key.addr == addr)
             .map(|(_, surface)| surface.dirty)
+    }
+
+    /// whether a translated vertex program linked, so draws shade on the GPU:
+    /// a draw whose translation or link failed falls back to the CPU, which
+    /// still draws the right pixels, only thru the placed path
+    #[cfg(test)]
+    pub(crate) fn shades_on_the_gpu(&self) -> bool {
+        self.shaded_programs.values().any(|made| made.is_ok())
     }
 
     fn evict_to_budget<M: GpuMemory>(&mut self, memory: &mut M, incoming_bytes: u64) {
@@ -3338,17 +3353,25 @@ unsafe fn delete_surface(gl: &glow::Context, surface: Surface) {
     }
 }
 
-/// where each field of the shading words starts, the order the packing in
-/// draw_shaded lays them out in and the vertex stage's uniform arrays fill
-/// from: the float uniforms take the first 96 words, the integer ones 16, then
-/// the bools, two words of padding, the semantics 24, the depth map 4, the
-/// viewport 4 and the input attributes' places 64, and the rest stays zero
-const INTEGER_WORDS: usize = 96;
-const BOOLS_WORD: usize = 112;
-const SEMANTICS_WORDS: usize = 116;
-const DEPTH_MAP_WORDS: usize = 140;
-const VIEWPORT_WORDS: usize = 144;
-const ATTRIBUTE_WORDS: usize = 148;
+/// where each field of the shading words starts, in words, the order the packing
+/// in draw_shaded lays them out in and the vertex stage's uniform arrays fill
+/// from: the float uniforms take the first 96 vec4s, four words each, the
+/// integer ones 4 vec4s, then the bools and entry, two words of padding, the
+/// semantics 24, the depth map 4, the viewport 4 and the input attributes'
+/// places 64, and the 64 words of defaults stay past them. Each offset derives
+/// from the packing before it, so the words and the arrays cannot drift apart:
+/// a vec4 field counts four words, not one
+const INTEGER_WORDS: usize = 96 * 4;
+const BOOLS_WORD: usize = INTEGER_WORDS + 4 * 4;
+const SEMANTICS_WORDS: usize = BOOLS_WORD + 4;
+const DEPTH_MAP_WORDS: usize = SEMANTICS_WORDS + crate::shader::glsl::SEMANTICS;
+const VIEWPORT_WORDS: usize = DEPTH_MAP_WORDS + 4;
+const ATTRIBUTE_WORDS: usize = VIEWPORT_WORDS + 4;
+
+const _: () = assert!(
+    crate::shader::glsl::SHADING_WORDS == ATTRIBUTE_WORDS + 16 * 4 + 16 * 4,
+    "the shading words' fields must fill the block the vertex stage reads",
+);
 
 /// the shading words into a translated vertex stage's uniform arrays, the same
 /// fields the storage block the Vulkan flavor reads holds, in the same order

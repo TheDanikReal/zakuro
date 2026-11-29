@@ -981,6 +981,11 @@ impl Uniforms {
 pub(crate) struct OpenGlRasterizer {
     gl: std::sync::Arc<glow::Context>,
     program: glow::Program,
+    /// the fragment stage compiled once, attached to every program made after
+    /// it: the uber shader is a big one, and every translated vertex program
+    /// links w/ it, so compiling it per program made each one cost what the
+    /// first did, on a slow compiler for minutes
+    fragment_shader: glow::Shader,
     uniforms: Uniforms,
     vertex_array: glow::VertexArray,
     vertices: glow::Buffer,
@@ -1024,6 +1029,9 @@ pub(crate) struct OpenGlRasterizer {
     /// the vertex programs the GL shades draws with, by the program's
     /// fingerprint, its entry point and the semantics it hands the varyings by
     shaded_programs: HashMap<ShadedKey, Result<ShadedProgram, String>>,
+    /// the driver's compiled programs kept between runs, so the second time a
+    /// game starts it loads them instead of compiling them again
+    program_cache: ProgramCache,
     /// the texture the input registers' words upload into, which the vertex
     /// stage reads its inputs out of
     inputs_texture: glow::Texture,
@@ -1108,6 +1116,7 @@ impl Drop for OpenGlRasterizer {
                 }
             }
             self.gl.delete_program(self.program);
+            self.gl.delete_shader(self.fragment_shader);
             self.gl.delete_program(self.transfer_program);
             self.gl.delete_program(self.upright_program);
             self.gl.delete_vertex_array(self.utility_vertex_array);
@@ -1165,7 +1174,32 @@ impl OpenGlRasterizer {
         }
 
         unsafe {
-            let program = link_program(&gl, VERTEX_SHADER, FRAGMENT_SHADER)?;
+            // the fragment stage first, once: every program made after it
+            // attaches this one compiled shader instead of compiling its own,
+            // which is the difference between a program costing its vertex
+            // stage's compile and it costing the whole uber shader's again
+            let since = std::time::Instant::now();
+            let fragment_shader = match compile_stage(&gl, glow::FRAGMENT_SHADER, FRAGMENT_SHADER) {
+                Ok(fragment_shader) => fragment_shader,
+                Err(error) => return Err(error),
+            };
+            log::info!("the fragment stage compiled in {:?}", since.elapsed());
+            let program_cache = ProgramCache::open();
+            let key = program_cache_key(VERTEX_SHADER, FRAGMENT_SHADER, &gl);
+            let program = match program_cache.load(&gl, key) {
+                Some(program) => program,
+                None => {
+                    let made = match link_program_with(&gl, VERTEX_SHADER, fragment_shader) {
+                        Ok(program) => program,
+                        Err(error) => {
+                            gl.delete_shader(fragment_shader);
+                            return Err(error);
+                        }
+                    };
+                    program_cache.keep(&gl, key, made);
+                    made
+                }
+            };
             let vertex_array = match gl.create_vertex_array() {
                 Ok(vertex_array) => vertex_array,
                 Err(error) => {
@@ -1365,6 +1399,7 @@ impl OpenGlRasterizer {
             Ok(Self {
                 gl,
                 program,
+                fragment_shader,
                 uniforms,
                 vertex_array,
                 vertices,
@@ -1390,6 +1425,7 @@ impl OpenGlRasterizer {
                 lut_fog_generation: u64::MAX,
                 last_lighting: None,
                 last_fog: None,
+                program_cache,
             })
         }
     }
@@ -2017,8 +2053,26 @@ impl OpenGlRasterizer {
         let glsl = unit
             .translate_gl(&semantics)
             .map_err(|error| format!("the vertex shader would not translate, {error}"))?;
-        let program = unsafe { link_program(&self.gl, &glsl, FRAGMENT_SHADER)? };
-        log::info!("the translated program linked in {:?}", started.elapsed());
+        log::info!(
+            "the vertex program translated in {:?}, linking it w/ the fragment stage",
+            started.elapsed()
+        );
+        let gl = &self.gl;
+        // the program's sources and this driver name its binary, so a second
+        // run loads it whole instead of compiling it again
+        let key = program_cache_key(&glsl, FRAGMENT_SHADER, gl);
+        let program = match self.program_cache.load(gl, key) {
+            Some(program) => {
+                log::info!("the translated program loaded from the cache, {:?}", started.elapsed());
+                program
+            }
+            None => {
+                let program = unsafe { link_program_with(gl, &glsl, self.fragment_shader)? };
+                self.program_cache.keep(gl, key, program);
+                log::info!("the translated program linked in {:?}", started.elapsed());
+                program
+            }
+        };
         unsafe {
             let gl = &self.gl;
             gl.use_program(Some(program));
@@ -3416,6 +3470,68 @@ unsafe fn set_shading_uniforms(gl: &glow::Context, shading: &ShadingUniforms, wo
     }
 }
 
+/// one shader stage compiled out of its source, the object its caller attaches
+/// or deletes
+unsafe fn compile_stage(
+    gl: &glow::Context,
+    kind: u32,
+    source: &str,
+) -> Result<glow::Shader, String> {
+    unsafe {
+        let shader = gl.create_shader(kind).map_err(|error| error.to_string())?;
+        gl.shader_source(shader, source);
+        gl.compile_shader(shader);
+        if !gl.get_shader_compile_status(shader) {
+            // the log read b4 the failed one is let go of, its name dead after
+            let log = gl.get_shader_info_log(shader);
+            gl.delete_shader(shader);
+            return Err(format!("OpenGL shader failed to compile: {log}"));
+        }
+        Ok(shader)
+    }
+}
+
+/// attaches the two compiled stages and links them, the driver's report of
+/// itself and the two sources on disk when it refuses, so a link the sources
+/// survive says what it ran on and what it refused
+/// the stages stay attached and alive, the caller disposes of them
+unsafe fn link_compiled(
+    gl: &glow::Context,
+    program: glow::Program,
+    vertex: glow::Shader,
+    fragment: glow::Shader,
+    vertex_source: &str,
+    fragment_source: &str,
+) -> Result<(), String> {
+    unsafe {
+        gl.attach_shader(program, vertex);
+        gl.attach_shader(program, fragment);
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            let since = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_millis())
+                .unwrap_or_default();
+            let mut message = format!(
+                "OpenGL program failed to link: {} (GL on {}, {}, {})",
+                gl.get_program_info_log(program),
+                gl.get_parameter_string(glow::VENDOR),
+                gl.get_parameter_string(glow::RENDERER),
+                gl.get_parameter_string(glow::VERSION),
+            );
+            for (kind, source) in [("vertex", vertex_source), ("fragment", fragment_source)] {
+                let path = std::env::temp_dir().join(format!("zakuro-link-{since}-{kind}.glsl"));
+                if std::fs::write(&path, source).is_ok() {
+                    message.push_str(&format!(", the {} shader is at {}", kind, path.display()));
+                }
+            }
+            return Err(message);
+        }
+        Ok(())
+    }
+}
+
+/// compiles the two stages of a program made once and links them
 unsafe fn link_program(
     gl: &glow::Context,
     vertex_source: &str,
@@ -3423,63 +3539,178 @@ unsafe fn link_program(
 ) -> Result<glow::Program, String> {
     unsafe {
         let program = gl.create_program().map_err(|error| error.to_string())?;
-        let mut shaders = Vec::with_capacity(2);
         let result = (|| {
-            for (kind, source) in [
-                (glow::VERTEX_SHADER, vertex_source),
-                (glow::FRAGMENT_SHADER, fragment_source),
-            ] {
-                let shader = gl.create_shader(kind).map_err(|error| error.to_string())?;
-                shaders.push(shader);
-                gl.shader_source(shader, source);
-                gl.compile_shader(shader);
-                if !gl.get_shader_compile_status(shader) {
-                    return Err(format!(
-                        "OpenGL shader failed to compile: {}",
-                        gl.get_shader_info_log(shader)
-                    ));
+            let vertex = compile_stage(gl, glow::VERTEX_SHADER, vertex_source)?;
+            let fragment = match compile_stage(gl, glow::FRAGMENT_SHADER, fragment_source) {
+                Ok(fragment) => fragment,
+                Err(error) => {
+                    gl.delete_shader(vertex);
+                    return Err(error);
                 }
-                gl.attach_shader(program, shader);
-            }
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) {
-                // the driver's report of itself, and the two shaders that would
-                // not link, on disk, so a link the driver refuses but the
-                // sources survive says what it ran on and what it refused
-                let since = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|since| since.as_millis())
-                    .unwrap_or_default();
-                let mut message = format!(
-                    "OpenGL program failed to link: {} (GL on {}, {}, {})",
-                    gl.get_program_info_log(program),
-                    gl.get_parameter_string(glow::VENDOR),
-                    gl.get_parameter_string(glow::RENDERER),
-                    gl.get_parameter_string(glow::VERSION),
-                );
-                for (kind, source) in [("vertex", vertex_source), ("fragment", fragment_source)] {
-                    let path = std::env::temp_dir().join(format!("zakuro-link-{since}-{kind}.glsl"));
-                    if std::fs::write(&path, source).is_ok() {
-                        message.push_str(&format!(", the {} shader is at {}", kind, path.display()));
-                    }
-                }
-                return Err(message);
-            }
+            };
+            let linked =
+                link_compiled(gl, program, vertex, fragment, vertex_source, fragment_source);
+            gl.detach_shader(program, vertex);
+            gl.delete_shader(vertex);
+            gl.detach_shader(program, fragment);
+            gl.delete_shader(fragment);
+            linked?;
             Ok(())
         })();
         if let Err(error) = result {
             gl.delete_program(program);
-            for shader in shaders {
-                gl.delete_shader(shader);
-            }
             return Err(error);
-        }
-        for shader in shaders {
-            gl.detach_shader(program, shader);
-            gl.delete_shader(shader);
         }
         Ok(program)
     }
+}
+
+/// links a vertex stage compiled fresh w/ a fragment stage compiled once and
+/// shared by every program after it, which each of them skips compiling
+unsafe fn link_program_with(
+    gl: &glow::Context,
+    vertex_source: &str,
+    fragment: glow::Shader,
+) -> Result<glow::Program, String> {
+    unsafe {
+        let program = gl.create_program().map_err(|error| error.to_string())?;
+        let result = (|| {
+            let vertex = compile_stage(gl, glow::VERTEX_SHADER, vertex_source)?;
+            let linked = link_compiled(gl, program, vertex, fragment, vertex_source, FRAGMENT_SHADER);
+            gl.detach_shader(program, vertex);
+            gl.delete_shader(vertex);
+            linked?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            gl.delete_program(program);
+            return Err(error);
+        }
+        Ok(program)
+    }
+}
+
+/// what a compiled program goes by between runs: its two sources and the
+/// driver that compiled them, so a driver's update compiles everything again
+/// instead of loading what it cannot read
+fn program_cache_key(vertex_source: &str, fragment_source: &str, gl: &glow::Context) -> u64 {
+    let (version, renderer) = unsafe {
+        (gl.get_parameter_string(glow::VERSION), gl.get_parameter_string(glow::RENDERER))
+    };
+    let mut hash = 0u64;
+    let parts: [&str; 4] = [vertex_source, fragment_source, &version, &renderer];
+    for part in parts {
+        for chunk in part.as_bytes().as_chunks::<8>().0 {
+            hash = cache_hash_mix(hash, u64::from_le_bytes(*chunk));
+        }
+        // the length goes in too, so sources ending the same way hash apart
+        hash = cache_hash_mix(hash, part.len() as u64);
+    }
+    hash
+}
+
+fn cache_hash_mix(hash: u64, word: u64) -> u64 {
+    (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95)
+}
+
+/// the driver's compiled programs kept between runs, one file each, named by
+/// the program's sources and the driver: a program the driver compiles slow
+/// (Intel's Gen8 GL ones run seconds a piece, and a game runs dozens) compiles
+/// on a machine once instead of every time the game starts
+struct ProgramCache {
+    dir: Option<std::path::PathBuf>,
+}
+
+impl ProgramCache {
+    /// the directory the programs are kept in, none when there is nowhere to
+    /// keep them or the tests are running
+    fn open() -> Self {
+        if cfg!(test) {
+            return Self { dir: None };
+        }
+        let var = |name: &str| {
+            std::env::var_os(name).filter(|value| !value.is_empty()).map(std::path::PathBuf::from)
+        };
+        let dir = if cfg!(windows) {
+            var("LOCALAPPDATA")
+        } else if cfg!(target_os = "macos") {
+            var("HOME").map(|home| home.join("Library/Caches"))
+        } else {
+            var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|home| home.join(".cache")))
+        };
+        Self { dir: dir.map(|dir| dir.join("zakuro").join("gl-programs")) }
+    }
+
+    /// a program made live again from its cached binary, none when there is no
+    /// file, it reads as garbage, or the driver refuses it
+    unsafe fn load(&self, gl: &glow::Context, key: u64) -> Option<glow::Program> {
+        let path = self.dir.as_ref()?.join(format!("{key:016x}.bin"));
+        let bytes = std::fs::read(&path).ok()?;
+        let Some((format, body)) = program_file_binary(&bytes) else {
+            log::info!("the cached program at {} is not one, compiling again", path.display());
+            let _ = std::fs::remove_file(&path);
+            return None;
+        };
+        let program = gl.create_program().ok()?;
+        unsafe {
+            gl.program_binary(program, &glow::ProgramBinary { buffer: body.to_vec(), format });
+            // a load the driver only promises b4 it runs the link status says done
+            let good = gl.get_program_link_status(program);
+            if !good {
+                log::info!(
+                    "the cached program at {} would not load, compiling again",
+                    path.display()
+                );
+                gl.delete_program(program);
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+        }
+        Some(program)
+    }
+
+    /// the linked program's binary onto disk, what the next run loads
+    unsafe fn keep(&self, gl: &glow::Context, key: u64, program: glow::Program) {
+        let Some(dir) = &self.dir else { return };
+        let binary = unsafe { gl.get_program_binary(program) };
+        let Some(binary) = binary else { return };
+        if binary.buffer.is_empty() {
+            return;
+        }
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            log::info!("the compiled programs of this driver cannot be kept, {error}");
+            return;
+        }
+        let path = dir.join(format!("{key:016x}.bin"));
+        match std::fs::write(&path, program_file_bytes(&binary)) {
+            Ok(()) => log::info!("the compiled program kept at {}", path.display()),
+            Err(error) => log::info!("the compiled program could not be kept, {error}"),
+        }
+    }
+}
+
+/// a cached program as it sits in its file: the binary format and the length
+/// lead, both plain, so a half written file reads as garbage
+fn program_file_bytes(binary: &glow::ProgramBinary) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(binary.buffer.len() + 12);
+    bytes.extend_from_slice(&binary.format.to_le_bytes());
+    bytes.extend_from_slice(&(binary.buffer.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&binary.buffer);
+    bytes
+}
+
+/// the format and the binary a cache file holds, none when it is not one
+fn program_file_binary(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let format = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+    let length = u64::from_le_bytes(bytes[4..12].try_into().ok()?) as usize;
+    let body = bytes.get(12..)?;
+    if body.len() != length {
+        return None;
+    }
+    Some((format, body))
 }
 
 fn compare(value: super::Compare) -> u32 {
@@ -3681,10 +3912,53 @@ fn version_at_least(version: &str, major: u32, minor: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        color_format, depth_to_linear, linear_to_tiled, linear_to_tiled_bytes, tiled_to_linear,
-        version_at_least,
+        color_format, depth_to_linear, linear_to_tiled, linear_to_tiled_bytes,
+        program_file_binary, program_file_bytes, tiled_to_linear, version_at_least,
     };
     use crate::format::ColorFormat;
+
+    /// a program's binary round trips thru its cache file, and what a run wrote
+    /// the next one reads back whole
+    #[test]
+    fn program_files_round_trip() {
+        let binary = glow::ProgramBinary { buffer: vec![1, 2, 3, 4, 5], format: 7 };
+        let bytes = program_file_bytes(&binary);
+        let (format, body) = program_file_binary(&bytes).expect("the file read back");
+        assert_eq!(format, 7);
+        assert_eq!(body, &[1, 2, 3, 4, 5]);
+    }
+
+    /// a file cut short, or one w/ a length that disagrees, reads as no program
+    #[test]
+    fn broken_program_files_read_as_none() {
+        let binary = glow::ProgramBinary { buffer: vec![9; 40], format: 2 };
+        let bytes = program_file_bytes(&binary);
+        for cut in [0, 5, 12, 20, 40] {
+            assert!(program_file_binary(&bytes[..cut]).is_none(), "a file of {cut} bytes read as one");
+        }
+        // a length that names more or less than the file carries
+        let mut lying = bytes.clone();
+        lying[8] = 0xFF;
+        assert!(program_file_binary(&lying).is_none());
+        let mut empty = program_file_bytes(&glow::ProgramBinary { buffer: Vec::new(), format: 2 });
+        empty[4..12].copy_from_slice(&0u64.to_le_bytes());
+        let (format, body) = program_file_binary(&empty).expect("an empty binary is still one");
+        assert_eq!((format, body.len()), (2, 0));
+    }
+
+    /// the key runs off the sources and the driver: sources apart, keys apart;
+    /// a change anywhere compiles again instead of loading what another
+    /// version's driver left
+    #[test]
+    fn program_keys_hash_their_parts() {
+        let mixed = |parts: [u64; 2]| parts.iter().fold(0u64, |hash, &word| super::cache_hash_mix(hash, word));
+        assert_ne!(mixed([1, 2]), mixed([2, 1]));
+        assert_ne!(mixed([1, 2]), mixed([1, 3]));
+        assert_eq!(mixed([7, 8]), mixed([7, 8]));
+        // the key is stable across runs, it names files on disk
+        let again = mixed([7, 8]);
+        assert_eq!(mixed([7, 8]), again);
+    }
 
     #[test]
     fn recognizes_required_opengl_versions() {

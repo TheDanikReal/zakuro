@@ -3795,8 +3795,15 @@ unsafe fn pipeline_for_stages(
 ) -> Result<Pipeline, String> {
     unsafe {
         let pipeline = pipelines.create(gl)?;
+        // use_program_stages only takes stages on the pipeline bound to the
+        // context, the core separate shader objects' way: the direct state
+        // access form that would take them on any pipeline is one of the GL
+        // 4.5 calls a driver this old does not carry, so the fresh pipeline
+        // binds, takes its stages and leaves the binding again
+        pipelines.bind(gl, pipeline);
         pipelines.use_stage(pipeline, glow::VERTEX_SHADER_BIT, vertex);
         pipelines.use_stage(pipeline, glow::FRAGMENT_SHADER_BIT, fragment);
+        pipelines.unbind(gl);
         Ok(pipeline)
     }
 }
@@ -3844,7 +3851,7 @@ struct PipelineGl {
     /// marks a program separable, before its link or its binary's load, so a
     /// pipeline may take one stage of it
     program_parameter_i: unsafe extern "system" fn(std::ffi::c_uint, std::ffi::c_uint, std::ffi::c_int),
-    create_program_pipelines: unsafe extern "system" fn(std::ffi::c_int, *mut std::ffi::c_uint),
+    gen_program_pipelines: unsafe extern "system" fn(std::ffi::c_int, *mut std::ffi::c_uint),
     delete_program_pipelines: unsafe extern "system" fn(std::ffi::c_int, *const std::ffi::c_uint),
     bind_program_pipeline: unsafe extern "system" fn(std::ffi::c_uint),
     use_program_stages: unsafe extern "system" fn(std::ffi::c_uint, std::ffi::c_uint, std::ffi::c_uint),
@@ -3864,7 +3871,7 @@ impl PipelineGl {
         unsafe {
             Ok(Self {
                 program_parameter_i: std::mem::transmute(find("glProgramParameteri")?),
-                create_program_pipelines: std::mem::transmute(find("glCreateProgramPipelines")?),
+                gen_program_pipelines: std::mem::transmute(find("glGenProgramPipelines")?),
                 delete_program_pipelines: std::mem::transmute(find("glDeleteProgramPipelines")?),
                 bind_program_pipeline: std::mem::transmute(find("glBindProgramPipeline")?),
                 use_program_stages: std::mem::transmute(find("glUseProgramStages")?),
@@ -3884,7 +3891,7 @@ impl PipelineGl {
     unsafe fn create(&self, gl: &glow::Context) -> Result<Pipeline, String> {
         unsafe {
             let mut name = 0u32;
-            (self.create_program_pipelines)(1, &mut name);
+            (self.gen_program_pipelines)(1, &mut name);
             u32::try_from(name)
                 .ok()
                 .and_then(std::num::NonZeroU32::new)

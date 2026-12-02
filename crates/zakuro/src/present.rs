@@ -150,9 +150,12 @@ impl Backend {
                     // the current one; the thread is one per process, so the
                     // objects leaking till exit cost nothing
                     std::mem::forget((context, surface));
-                    Ok(zakuro_gpu::context_from_loader(|name| {
+                    // the factory may be asked for another context later, so
+                    // the loader gets its own copy of the display handle
+                    let loader_display = display.clone();
+                    Ok(zakuro_gpu::context_from_loader(move |name| {
                         let name = std::ffi::CString::new(name).expect("no nul in a GL name");
-                        display.get_proc_address(&name)
+                        loader_display.get_proc_address(&name)
                     }))
                 })))
             }
@@ -289,7 +292,7 @@ fn create_opengl(
     let size = window.inner_size();
     let presenter = unsafe {
         GlPresenter::new(
-            |name| {
+            move |name| {
                 let name = std::ffi::CString::new(name).unwrap();
                 display.get_proc_address(&name)
             },

@@ -62,7 +62,7 @@ impl Drop for GlxSession {
 }
 
 /// the context the GL-dependent tests share, none where the machine has no GL
-fn software_opengl() -> Option<std::sync::Arc<glow::Context>> {
+fn software_opengl() -> Option<SharedOpenGlContext> {
     #[cfg(target_os = "linux")]
     match try_software_opengl() {
         Ok(context) => Some(context),
@@ -86,16 +86,16 @@ fn software_opengl() -> Option<std::sync::Arc<glow::Context>> {
 }
 
 /// one GL context per test thread, the tests on it taking fresh rasterizers off it
-fn shared_opengl() -> Option<std::sync::Arc<glow::Context>> {
+fn shared_opengl() -> Option<SharedOpenGlContext> {
     thread_local! {
-        static CONTEXT: Option<std::sync::Arc<glow::Context>> = software_opengl();
+        static CONTEXT: Option<SharedOpenGlContext> = software_opengl();
     }
     CONTEXT.with(|context| context.clone())
 }
 
 /// the OpenGL resources for one test, none when there is no context to draw with
 fn opengl_resources() -> Option<Resources> {
-    let context = SharedOpenGlContext(shared_opengl()?);
+    let context = shared_opengl()?;
     let renderer = unsafe { opengl::OpenGlRasterizer::new(context) };
     match renderer {
         Ok(renderer) => Some(Resources {
@@ -110,7 +110,10 @@ fn opengl_resources() -> Option<Resources> {
 }
 
 #[cfg(target_os = "linux")]
-fn try_software_opengl() -> Result<std::sync::Arc<glow::Context>, String> {
+unsafe impl Sync for GlxSession {}
+
+#[cfg(target_os = "linux")]
+fn try_software_opengl() -> Result<SharedOpenGlContext, String> {
     use std::os::raw::c_int;
     use x11_dl::glx::{self, arb, Glx};
     use x11_dl::xlib::Xlib;
@@ -213,15 +216,17 @@ fn try_software_opengl() -> Result<std::sync::Arc<glow::Context>, String> {
             return Err("GLX would not make the context current".to_owned());
         }
 
-        let loader = |name: &str| -> *const std::os::raw::c_void {
+        let session_arc = std::sync::Arc::new(session);
+        let loader_session = session_arc.clone();
+        let loader = move |name: &str| -> *const std::os::raw::c_void {
             let name = std::ffi::CString::new(name).expect("no nul in a GL name");
-            (session.glx.glXGetProcAddress)(name.as_ptr() as *const u8)
+            (loader_session.glx.glXGetProcAddress)(name.as_ptr() as *const u8)
                 .map(|function| function as *const std::os::raw::c_void)
                 .unwrap_or(std::ptr::null())
         };
-        let context = glow::Context::from_loader_function(loader);
-        std::mem::forget(session); // the context lives for the test; the process exits after
-        Ok(std::sync::Arc::new(context))
+        let (context, loader) = opengl::context_from_loader(loader);
+        std::mem::forget(session_arc); // the context lives for the test; the process exits after
+        Ok(SharedOpenGlContext { gl: context, loader })
     }
 }
 
@@ -3274,7 +3279,7 @@ fn gpu_with_draw(
 ) -> Option<(Gpu, CountingMemory)> {
     let mut gpu = Gpu::new();
     if attach_opengl {
-        let context = SharedOpenGlContext(shared_opengl()?);
+        let context = shared_opengl()?;
         gpu.enable_opengl_renderer(context, None).expect("the context works");
     }
     // the vertex shader: position from v0, color from v1
@@ -3491,10 +3496,12 @@ fn opengl_vertex_shaders_match_the_cpu() {
 
 /// the OpenGL resources, w/ the compile worker running on a context of its own
 fn opengl_resources_with_worker() -> Option<Resources> {
-    let context = SharedOpenGlContext(shared_opengl()?);
+    let context = shared_opengl()?;
     let factory = opengl::CompileContextFactory(std::sync::Arc::new(|| {
         // the worker's own context, another one on this driver made on its thread
-        shared_opengl().ok_or_else(|| "no second OpenGL context to compile on".to_owned())
+        shared_opengl()
+            .map(|context| (context.gl, context.loader))
+            .ok_or_else(|| "no second OpenGL context to compile on".to_owned())
     }));
     let renderer = unsafe { opengl::OpenGlRasterizer::with_compile_context(context, Some(factory)) };
     match renderer {
@@ -3907,7 +3914,7 @@ fn opengl_shows_transferred_screens_directly() {
     };
     // read the upright texture back, the screen's rows top first
     let mut upright = vec![0u8; 16 * 16 * 4];
-    let gl = shared_opengl().expect("the context the rasterizer drew on");
+    let gl = shared_opengl().expect("the context the rasterizer drew on").gl;
     unsafe {
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
         gl.get_tex_image(

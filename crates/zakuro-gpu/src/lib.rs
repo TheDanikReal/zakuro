@@ -27,7 +27,7 @@ pub use interpolation::Matches;
 /// the compile worker's context factory, what the shell hands
 /// enable_opengl_renderer so a slow driver compile never stops the draws
 #[cfg(feature = "opengl")]
-pub use raster::opengl::{CompileContextFactory, context_from_loader};
+pub use raster::opengl::{CompileContextFactory, GlLoader, context_from_loader};
 use registers::*;
 pub use backend::{layout, place, GpuScreen, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, ScreenOrientation, Shown, Stereo, StereoMode, Viewport};
 pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
@@ -35,7 +35,12 @@ pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
 pub use device::SharedDevice;
 #[cfg(feature = "opengl")]
 #[derive(Clone)]
-pub struct SharedOpenGlContext(pub(crate) std::sync::Arc<glow::Context>);
+pub struct SharedOpenGlContext {
+    pub(crate) gl: std::sync::Arc<glow::Context>,
+    /// the loader the glow context came from, so the rasterizer can find the
+    /// program pipelines' entry points glow does not wrap by the same names
+    pub(crate) loader: GlLoader,
+}
 
 #[cfg(feature = "opengl")]
 impl std::fmt::Debug for SharedOpenGlContext {

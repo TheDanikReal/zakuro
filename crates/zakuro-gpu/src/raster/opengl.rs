@@ -606,20 +606,21 @@ struct CachedTexture {
     last_used: u64,
 }
 
-/// the fragment shader's uniform locations, fetched once per context
 /// the vertices a draw hands the vertex stage
     enum VertexSource {
     /// placed vertices, six vec4s a vertex, drawn thru the vertex array
     Placed {
         floats: Vec<f32>,
-        uniforms: Uniforms,
     },
     /// the GPU shades: the translated program runs, its uniforms and the input
     /// registers' words ride uniform arrays and a texture, and GL clips and
     /// culls the triangles the topology names
     Shaded {
-        program: glow::Program,
-        uniforms: Uniforms,
+        /// the vertex stage's own program, the uniforms of its arrays going
+        /// over w/ glProgramUniform under the pipeline's use of it
+        vertex: glow::Program,
+        /// the pipeline this stage draws under, the fragment stage shared
+        pipeline: Pipeline,
         /// where the shading words' uniform arrays sit
         shading: ShadingUniforms,
         /// the target's own size, which the placed position divides by
@@ -664,6 +665,10 @@ pub(crate) struct ShadedDraw<'a> {
 
 #[derive(Clone)]
 struct Uniforms {
+    /// the fragment stage's program, the one all these locations answer to; the
+    /// draws are under a pipeline of its own, so the uniforms go over
+    /// w/ glProgramUniform and no use_program anywhere in the draw path
+    program: glow::Program,
     depth_scale: Option<glow::UniformLocation>,
     depth_offset: Option<glow::UniformLocation>,
     w_buffer: Option<glow::UniformLocation>,
@@ -923,12 +928,12 @@ pub(crate) struct Transfer {
 
 /// OpenGL resources are created and used on the thread where the context is current.
 impl Uniforms {
-    /// where a program's uniforms sit, the uber fragment stage and every
-    /// translated vertex stage sharing the same names
+    /// where the fragment stage's uniforms sit, fetched once off the one shared
+    /// program
     fn for_program(gl: &glow::Context, program: glow::Program) -> Uniforms {
         unsafe {
             Uniforms {
-
+                program,
             depth_scale: gl.get_uniform_location(program, "depth_scale"),
             depth_offset: gl.get_uniform_location(program, "depth_offset"),
             w_buffer: gl.get_uniform_location(program, "w_buffer"),
@@ -980,13 +985,21 @@ impl Uniforms {
 
 pub(crate) struct OpenGlRasterizer {
     gl: std::sync::Arc<glow::Context>,
-    program: glow::Program,
-    /// the fragment stage compiled once, attached to every program made after
-    /// it: the uber shader is a big one, and every translated vertex program
-    /// links w/ it, so compiling it per program made each one cost what the
-    /// first did, on a slow compiler for minutes
-    fragment_shader: glow::Shader,
+    /// the fragment uber stage as its own separable program, linked once and
+    /// shared by every pipeline after it: a whole program link made each
+    /// translated vertex program pay the uber shader's link again, which on a
+    /// slow linker ran minutes a program; apart, the fragment stage's link
+    /// runs once and a vertex program's runs on its own small source
+    fragment_program: glow::Program,
+    /// the pass-through vertex stage, the placed draws' own program
+    vertex: glow::Program,
+    /// the placed draws' pipeline, this vertex stage and the fragment one
+    placed_pipeline: Pipeline,
+    /// the fragment stage's uniforms, fetched once, every pipeline's draws
+    /// setting them on this one program
     uniforms: Uniforms,
+    /// the pipeline entry points, the five glow does not wrap
+    pipelines: PipelineGl,
     vertex_array: glow::VertexArray,
     vertices: glow::Buffer,
     /// the program display transfers the renderer takes run on
@@ -1055,11 +1068,15 @@ pub(super) fn shaded_key(
     (unit.fingerprint(), unit.entry_point, semantics)
 }
 
-/// a vertex stage for one translated program: the linked program and where its
-/// uniforms sit, plus the two per-draw values the fragment stage cannot know
+/// a vertex stage for one translated program: the stage program alone and the
+/// pipeline it draws under, plus the two per-draw values the fragment stage
+/// cannot know
 struct ShadedProgram {
-    program: glow::Program,
-    uniforms: Uniforms,
+    /// the vertex stage's own separable program, the fragment stage riding
+    /// every program's pipeline off the one shared program
+    vertex: glow::Program,
+    /// the pipeline the draws run thru, this stage and the fragment one bound
+    pipeline: Pipeline,
     /// where the shading words' uniform arrays sit
     shading: ShadingUniforms,
     /// the target's own size, which the placed position divides by
@@ -1073,6 +1090,8 @@ struct ShadedProgram {
 /// so every one is optional
 #[derive(Clone)]
 struct ShadingUniforms {
+    /// the vertex stage's program, the one all these locations answer to
+    program: glow::Program,
     floats: Option<glow::UniformLocation>,
     integers: Option<glow::UniformLocation>,
     bools: Option<glow::UniformLocation>,
@@ -1084,10 +1103,11 @@ struct ShadingUniforms {
 }
 
 impl ShadingUniforms {
-    /// where one program's arrays sit, fetched once after the link
+    /// where one stage's arrays sit, fetched once after the link
     fn for_program(gl: &glow::Context, program: glow::Program) -> ShadingUniforms {
         unsafe {
             ShadingUniforms {
+                program,
                 floats: gl.get_uniform_location(program, "floats[0]"),
                 integers: gl.get_uniform_location(program, "integers[0]"),
                 bools: gl.get_uniform_location(program, "bools"),
@@ -1130,11 +1150,13 @@ impl Drop for OpenGlRasterizer {
             self.gl.delete_buffer(self.indices_buffer);
             for (_, made) in self.shaded_programs.drain() {
                 if let Ok(made) = made {
-                    self.gl.delete_program(made.program);
+                    self.gl.delete_program(made.vertex);
+                    self.pipelines.delete(&self.gl, made.pipeline);
                 }
             }
-            self.gl.delete_program(self.program);
-            self.gl.delete_shader(self.fragment_shader);
+            self.gl.delete_program(self.vertex);
+            self.gl.delete_program(self.fragment_program);
+            self.pipelines.delete(&self.gl, self.placed_pipeline);
             self.gl.delete_program(self.transfer_program);
             self.gl.delete_program(self.upright_program);
             self.gl.delete_vertex_array(self.utility_vertex_array);
@@ -1197,46 +1219,71 @@ impl OpenGlRasterizer {
         context: crate::SharedOpenGlContext,
         compile_context: Option<CompileContextFactory>,
     ) -> Result<Self, String> {
-        let gl = context.0;
+        let gl = context.gl;
         let version = unsafe { gl.get_parameter_string(glow::VERSION) };
         if !version_at_least(&version, 4, 3) {
             return Err(format!(
                 "OpenGL 4.3 is required for hardware rasterization, found {version}"
             ));
         }
+        // the pipeline calls off the same loader the context's own functions
+        // came from, the five glow does not wrap
+        let pipelines = PipelineGl::load(&context.loader)?;
 
         unsafe {
-            // the fragment stage first, once: every program made after it
-            // attaches this one compiled shader instead of compiling its own,
-            // which is the difference between a program costing its vertex
-            // stage's compile and it costing the whole uber shader's again
-            let since = std::time::Instant::now();
-            let fragment_shader = match compile_stage(&gl, glow::FRAGMENT_SHADER, FRAGMENT_SHADER) {
-                Ok(fragment_shader) => fragment_shader,
-                Err(error) => return Err(error),
-            };
-            log::info!("the fragment stage compiled in {:?}", since.elapsed());
             let program_cache = ProgramCache::open();
+            // the fragment stage first, once: its own separable program,
+            // linked alone, which is the one time the driver works the uber
+            // shader over at a link. The whole program links before it made
+            // every translated vertex program pay that again, minutes a
+            // program on a slow linker. Its binary is kept on its own, so the
+            // next run loads it whole and even this one long link is gone
+            let started = std::time::Instant::now();
+            let fragment_key = program_cache_key(FRAGMENT_SHADER, &gl);
+            let fragment_program = match program_cache.load(&gl, fragment_key, &pipelines) {
+                Some(program) => {
+                    log::info!("the fragment stage loaded from the cache in {:?}", started.elapsed());
+                    program
+                }
+                None => {
+                    let made = link_separable_program(&gl, &pipelines, glow::FRAGMENT_SHADER, FRAGMENT_SHADER)?;
+                    program_cache.keep(&gl, fragment_key, made);
+                    log::info!("the fragment stage linked on its own in {:?}", started.elapsed());
+                    made
+                }
+            };
             let compile_worker = compile_context.map(|factory| CompileWorker::start(factory, program_cache.dir.clone()));
-            let key = program_cache_key(VERTEX_SHADER, FRAGMENT_SHADER, &gl);
-            let program = match program_cache.load(&gl, key) {
+            // the pass-through vertex stage, its own separable program, and
+            // the placed draws' pipeline w/ the fragment stage on it
+            let vertex_key = program_cache_key(VERTEX_SHADER, &gl);
+            let vertex = match program_cache.load(&gl, vertex_key, &pipelines) {
                 Some(program) => program,
                 None => {
-                    let made = match link_program_with(&gl, VERTEX_SHADER, fragment_shader) {
-                        Ok(program) => program,
+                    let made = match link_separable_program(&gl, &pipelines, glow::VERTEX_SHADER, VERTEX_SHADER) {
+                        Ok(made) => made,
                         Err(error) => {
-                            gl.delete_shader(fragment_shader);
+                            gl.delete_program(fragment_program);
                             return Err(error);
                         }
                     };
-                    program_cache.keep(&gl, key, made);
+                    program_cache.keep(&gl, vertex_key, made);
                     made
+                }
+            };
+            let placed_pipeline = match pipeline_for_stages(&gl, &pipelines, vertex, fragment_program) {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
+                    gl.delete_program(vertex);
+                    gl.delete_program(fragment_program);
+                    return Err(error);
                 }
             };
             let vertex_array = match gl.create_vertex_array() {
                 Ok(vertex_array) => vertex_array,
                 Err(error) => {
-                    gl.delete_program(program);
+                    gl.delete_program(vertex);
+                    gl.delete_program(fragment_program);
+                    pipelines.delete(&gl, placed_pipeline);
                     return Err(error.to_string());
                 }
             };
@@ -1244,7 +1291,9 @@ impl OpenGlRasterizer {
                 Ok(vertices) => vertices,
                 Err(error) => {
                     gl.delete_vertex_array(vertex_array);
-                    gl.delete_program(program);
+                    gl.delete_program(vertex);
+                    gl.delete_program(fragment_program);
+                    pipelines.delete(&gl, placed_pipeline);
                     return Err(error.to_string());
                 }
             };
@@ -1253,7 +1302,9 @@ impl OpenGlRasterizer {
                 Err(error) => {
                     gl.delete_buffer(vertices);
                     gl.delete_vertex_array(vertex_array);
-                    gl.delete_program(program);
+                    gl.delete_program(vertex);
+                    gl.delete_program(fragment_program);
+                    pipelines.delete(&gl, placed_pipeline);
                     return Err(error.to_string());
                 }
             };
@@ -1271,7 +1322,9 @@ impl OpenGlRasterizer {
                     gl.delete_texture(inputs_texture);
                     gl.delete_buffer(vertices);
                     gl.delete_vertex_array(vertex_array);
-                    gl.delete_program(program);
+                    gl.delete_program(vertex);
+                    gl.delete_program(fragment_program);
+                    pipelines.delete(&gl, placed_pipeline);
                     return Err(error.to_string());
                 }
             };
@@ -1296,24 +1349,25 @@ impl OpenGlRasterizer {
             gl.bind_vertex_array(None);
 
             // the samplers ride units 0 to 2 and the lighting and fog LUT unit 3,
-            // set once after the link
-            gl.use_program(Some(program));
+            // set once on the fragment stage's own program
             for unit in 0..3 {
                 if let Some(location) =
-                    gl.get_uniform_location(program, &format!("tex_image{unit}"))
+                    gl.get_uniform_location(fragment_program, &format!("tex_image{unit}"))
                 {
-                    gl.uniform_1_i32(Some(&location), unit as i32);
+                    gl.program_uniform_1_i32(fragment_program, Some(&location), unit as i32);
                 }
             }
-            if let Some(location) = gl.get_uniform_location(program, "lut_image") {
-                gl.uniform_1_i32(Some(&location), 3);
+            if let Some(location) = gl.get_uniform_location(fragment_program, "lut_image") {
+                gl.program_uniform_1_i32(fragment_program, Some(&location), 3);
             }
             let lookup_tables = match gl.create_texture() {
                 Ok(texture) => texture,
                 Err(error) => {
                     gl.delete_buffer(vertices);
                     gl.delete_vertex_array(vertex_array);
-                    gl.delete_program(program);
+                    gl.delete_program(vertex);
+                    gl.delete_program(fragment_program);
+                    pipelines.delete(&gl, placed_pipeline);
                     return Err(error.to_string());
                 }
             };
@@ -1351,7 +1405,9 @@ impl OpenGlRasterizer {
                     gl.delete_buffer(vertices);
                     gl.delete_vertex_array(vertex_array);
                     gl.delete_texture(lookup_tables);
-                    gl.delete_program(program);
+                    gl.delete_program(vertex);
+                    gl.delete_program(fragment_program);
+                    pipelines.delete(&gl, placed_pipeline);
                     return Err(error.to_string());
                 }
             };
@@ -1381,7 +1437,7 @@ impl OpenGlRasterizer {
                 glow::PixelUnpackData::Slice(Some(&[0u8, 0, 0, 255])),
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
-            let uniforms = Uniforms::for_program(&gl, program);
+            let uniforms = Uniforms::for_program(&gl, fragment_program);
 
             // the transfer and upright programs, and the objects their
             // fullscreen passes share
@@ -1423,7 +1479,9 @@ impl OpenGlRasterizer {
                         gl.delete_vertex_array(vertex_array);
                         gl.delete_texture(lookup_tables);
                         gl.delete_texture(dummy_texture);
-                        gl.delete_program(program);
+                        gl.delete_program(vertex);
+                        gl.delete_program(fragment_program);
+                        pipelines.delete(&gl, placed_pipeline);
                         return Err(error);
                     }
                 }
@@ -1431,9 +1489,11 @@ impl OpenGlRasterizer {
 
             Ok(Self {
                 gl,
-                program,
-                fragment_shader,
+                fragment_program,
+                vertex,
+                placed_pipeline,
                 uniforms,
+                pipelines,
                 vertex_array,
                 vertices,
                 transfer_program,
@@ -1495,10 +1555,9 @@ impl OpenGlRasterizer {
         fragment: &FragmentSetup,
         vertices: VertexSource,
     ) -> Result<(), String> {
-        let (program, uniforms) = match &vertices {
-            VertexSource::Placed { uniforms, .. } => (self.program, uniforms.clone()),
-            VertexSource::Shaded { program, uniforms, .. } => (*program, uniforms.clone()),
-        };
+        // every draw's fragment uniforms go over on the one shared program,
+        // what the last draw set stays there for the next to keep
+        let uniforms = self.uniforms.clone();
 
         let (width, height) = (target.buffer_width, target.buffer_height);
         let bytes_per_pixel = target.format.bytes_per_pixel() as u32;
@@ -1597,11 +1656,10 @@ impl OpenGlRasterizer {
         // the textures go into GL before the draw, each uploaded once for as
         // long as the CPU decoder hands out the same texels
         let bound = self.bind_textures(textures)?;
-        // a shaded draw runs its own program, whose uniforms hold none of what
-        // the last draw's program was set to, so its combiners, lighting and
-        // fog arrays go over however unchanged the state looks
-        let own_program = matches!(vertices, VertexSource::Shaded { .. });
-        let tev_changed = own_program || self.last_tev.as_ref() != Some(&textures.tev);
+        // every draw's combiners, lighting and fog sit on the one shared
+        // fragment program, so a draw that keeps the last one's state skips
+        // the arrays over
+        let tev_changed = self.last_tev.as_ref() != Some(&textures.tev);
         // the lighting and fog tables into the LUT texture, a changed row only,
         // then the words the lighting state packed into, only when a draw
         // decoded different ones
@@ -1611,13 +1669,9 @@ impl OpenGlRasterizer {
             lighting.pack(&mut words);
             words
         });
-        let lighting_changed = own_program || lighting_words != self.last_lighting;
+        let lighting_changed = lighting_words != self.last_lighting;
         let fog_state = fragment.fog.map(|fog| (fog.color, fog.flip));
-        let fog_update = if own_program {
-            fog_state
-        } else {
-            fog_state.filter(|fog| self.last_fog.as_ref() != Some(fog))
-        };
+        let fog_update = fog_state.filter(|fog| self.last_fog.as_ref() != Some(fog));
 
         let framebuffer_complete = unsafe {
             let gl = &self.gl;
@@ -1754,28 +1808,42 @@ impl OpenGlRasterizer {
                     VertexSource::Placed { .. } => self.vertex_array,
                     VertexSource::Shaded { .. } => self.utility_vertex_array,
                 };
-                gl.use_program(Some(program));
+                // the draws run under a pipeline of the two stages, the
+                // fragment one shared, so the whole programs of glUseProgram
+                // draw nothing here. The presenter's screens draw whole on
+                // this context, and a driver that keeps a whole program
+                // current refuses a pipeline's unbind after one (llvmpipe
+                // does), which would leave this pipeline on the draws after
+                // it; no program is current while the pipelines are up
+                gl.use_program(None);
+                let pipeline = match vertices {
+                    VertexSource::Placed { .. } => self.placed_pipeline,
+                    VertexSource::Shaded { pipeline, .. } => pipeline,
+                };
+                self.pipelines.bind(gl, pipeline);
                 gl.bind_vertex_array(Some(vertex_array));
                 if let Some(location) = &uniforms.depth_scale {
-                    gl.uniform_1_f32(Some(location), depth_map.scale);
+                    gl.program_uniform_1_f32(uniforms.program, Some(location), depth_map.scale);
                 }
                 if let Some(location) = &uniforms.depth_offset {
-                    gl.uniform_1_f32(Some(location), depth_map.offset);
+                    gl.program_uniform_1_f32(uniforms.program, Some(location), depth_map.offset);
                 }
                 if let Some(location) = &uniforms.w_buffer {
-                    gl.uniform_1_i32(Some(location), depth_map.w_buffer as i32);
+                    gl.program_uniform_1_i32(uniforms.program, Some(location), depth_map.w_buffer as i32);
                 }
                 if let Some(location) = &uniforms.alpha_test {
-                    gl.uniform_1_i32(Some(location), output.alpha_test.is_some() as i32);
+                    gl.program_uniform_1_i32(uniforms.program, Some(location), output.alpha_test.is_some() as i32);
                 }
                 if let Some(location) = &uniforms.alpha_function {
-                    gl.uniform_1_i32(
+                    gl.program_uniform_1_i32(
+                        uniforms.program,
                         Some(location),
                         output.alpha_test.map_or(1, |(function, _)| function as i32),
                     );
                 }
                 if let Some(location) = &uniforms.alpha_reference {
-                    gl.uniform_1_i32(
+                    gl.program_uniform_1_i32(
+                        uniforms.program,
                         Some(location),
                         output
                             .alpha_test
@@ -1784,7 +1852,7 @@ impl OpenGlRasterizer {
                 }
                 self.set_texture_uniforms(&uniforms, textures, tev_changed);
                 if let Some(location) = &uniforms.lighting_active {
-                    gl.uniform_1_i32(Some(location), fragment.lighting.is_some() as i32);
+                    gl.program_uniform_1_i32(uniforms.program, Some(location), fragment.lighting.is_some() as i32);
                 }
                 if lighting_changed {
                     if let Some(words) = &lighting_words {
@@ -1792,14 +1860,14 @@ impl OpenGlRasterizer {
                     }
                 }
                 if let Some(location) = &uniforms.fog_active {
-                    gl.uniform_1_i32(Some(location), fragment.fog.is_some() as i32);
+                    gl.program_uniform_1_i32(uniforms.program, Some(location), fragment.fog.is_some() as i32);
                 }
                 if let Some((color, flip)) = &fog_update {
                     if let Some(location) = &uniforms.fog_flip {
-                        gl.uniform_1_i32(Some(location), *flip as i32);
+                        gl.program_uniform_1_i32(uniforms.program, Some(location), *flip as i32);
                     }
                     if let Some(location) = &uniforms.fog_color {
-                        gl.uniform_3_f32_slice(Some(location), color);
+                        gl.program_uniform_3_f32_slice(uniforms.program, Some(location), color);
                     }
                 }
                 for (unit, texture) in bound.iter().enumerate() {
@@ -1860,18 +1928,17 @@ impl OpenGlRasterizer {
                     );
                 }
                 match vertices {
-                    VertexSource::Placed { floats, .. } => {
+                    VertexSource::Placed { floats } => {
                         gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vertices));
                         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&floats), glow::STREAM_DRAW);
                         gl.draw_arrays(glow::TRIANGLES, 0, (floats.len() / 24) as i32);
                     }
-                    VertexSource::Shaded { program, uniforms, shading, buffer_size, flip, flipped, words, inputs, indices, count, cull } => {
-                        let _ = (program, uniforms);
+                    VertexSource::Shaded { vertex, pipeline: _, shading, buffer_size, flip, flipped, words, inputs, indices, count, cull } => {
                         if let Some(location) = buffer_size {
-                            gl.uniform_2_f32_slice(Some(&location), &[width as f32, height as f32]);
+                            gl.program_uniform_2_f32_slice(vertex, Some(&location), &[width as f32, height as f32]);
                         }
                         if let Some(location) = flip {
-                            gl.uniform_1_i32(Some(&location), flipped as i32);
+                            gl.program_uniform_1_i32(vertex, Some(&location), flipped as i32);
                         }
                         // the vertex stage reads its uniforms out of plain uniform
                         // arrays and the input registers' words out of an unsigned
@@ -1923,6 +1990,9 @@ impl OpenGlRasterizer {
                 }
                 gl.bind_vertex_array(None);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                // no pipeline stays bound past the draw, the presenter's own
+                // whole programs draw w/ glUseProgram on this context
+                self.pipelines.unbind(gl);
                 gl.disable(glow::SCISSOR_TEST);
                 gl.disable(glow::DEPTH_TEST);
                 gl.disable(glow::STENCIL_TEST);
@@ -1941,14 +2011,11 @@ impl OpenGlRasterizer {
         surface.initialized = true;
         surface.dirty = true;
         surface.depth_dirty |= depth.is_some_and(|d| d.write_depth || d.write_stencil);
-        // only the placed program's draws say what its uniforms hold: a shaded
-        // draw's combiners, lighting and fog went to its own linked program, so
-        // recording them here would make the next placed draw skip its updates
-        if !own_program {
-            self.last_tev = Some(textures.tev);
-            self.last_lighting = lighting_words;
-            self.last_fog = fog_state;
-        }
+        // what the draw left on the shared fragment program, the next draw
+        // keeps when it names the same state
+        self.last_tev = Some(textures.tev);
+        self.last_lighting = lighting_words;
+        self.last_fog = fog_state;
         memory.guard(target.addr, width * height * bytes_per_pixel);
         memory.guard_writes(target.addr, width * height * bytes_per_pixel);
         if let Some(depth) = depth {
@@ -2077,8 +2144,8 @@ impl OpenGlRasterizer {
             textures,
             fragment,
             VertexSource::Shaded {
-                program: made.program,
-                uniforms: made.uniforms.clone(),
+                vertex: made.vertex,
+                pipeline: made.pipeline,
                 shading: made.shading.clone(),
                 buffer_size: made.buffer_size,
                 flip: made.flip,
@@ -2093,9 +2160,9 @@ impl OpenGlRasterizer {
         Ok(triangles)
     }
 
-    /// the vertex stage for one program: the title's program translated to GLSL,
-    /// linked w/ the fragment stage the draws share, its samplers pointed at the
-    /// units and the two per-draw uniforms found
+    /// the vertex stage for one program: the title's program translated to
+    /// GLSL, linked on its own as a separable program w/ no fragment stage on
+    /// it, the pipeline w/ the one shared fragment stage made for the draws
     unsafe fn compile_shaded_program(
         &mut self,
         key: ShadedKey,
@@ -2110,14 +2177,15 @@ impl OpenGlRasterizer {
             .translate_gl(&semantics)
             .map_err(|error| format!("the vertex shader would not translate, {error}"))?;
         log::info!(
-            "the vertex program translated in {:?}, linking it w/ the fragment stage",
+            "the vertex program translated in {:?}, linking it on its own",
             started.elapsed()
         );
         let gl = &self.gl;
-        // the program's sources and this driver name its binary, so a second
-        // run loads it whole instead of compiling it again
-        let cache_key = program_cache_key(&glsl, FRAGMENT_SHADER, gl);
-        let program = match self.program_cache.load(gl, cache_key) {
+        // the stage's own source and this driver name its binary, so a second
+        // run loads it whole instead of compiling it again, and a fragment
+        // stage changed does not throw every program's kept binary away
+        let cache_key = program_cache_key(&glsl, gl);
+        let vertex = match self.program_cache.load(gl, cache_key, &self.pipelines) {
             Some(program) => {
                 log::info!("the translated program loaded from the cache, {:?}", started.elapsed());
                 program
@@ -2138,7 +2206,9 @@ impl OpenGlRasterizer {
                         return Err("its program compiles in the background".to_owned());
                     }
                 }
-                let program = unsafe { link_program_with(gl, &glsl, self.fragment_shader)? };
+                let program = unsafe {
+                    link_separable_program(gl, &self.pipelines, glow::VERTEX_SHADER, &glsl)?
+                };
                 let kept = self.program_cache.keep(gl, cache_key, program);
                 log::info!(
                     "the translated program linked in {:?}, {}",
@@ -2150,25 +2220,26 @@ impl OpenGlRasterizer {
         };
         unsafe {
             let gl = &self.gl;
-            gl.use_program(Some(program));
-            for texture in 0..3 {
-                if let Some(location) = gl.get_uniform_location(program, &format!("tex_image{texture}")) {
-                    gl.uniform_1_i32(Some(&location), texture as i32);
+            // the pipeline binds this vertex stage to the one shared fragment
+            // stage, what the draws run thru
+            let pipeline = match pipeline_for_stages(gl, &self.pipelines, vertex, self.fragment_program) {
+                Ok(pipeline) => pipeline,
+                Err(error) => {
+                    gl.delete_program(vertex);
+                    return Err(error);
                 }
-            }
-            if let Some(location) = gl.get_uniform_location(program, "lut_image") {
-                gl.uniform_1_i32(Some(&location), 3);
-            }
-            // the input registers' words ride unit 4, past the samplers
-            if let Some(location) = gl.get_uniform_location(program, "pica_inputs") {
-                gl.uniform_1_i32(Some(&location), 4);
+            };
+            // the input registers' words ride unit 4, past the samplers; the
+            // fragment stage's samplers sit on the one fragment program
+            if let Some(location) = gl.get_uniform_location(vertex, "pica_inputs") {
+                gl.program_uniform_1_i32(vertex, Some(&location), 4);
             }
             Ok(ShadedProgram {
-                program,
-                uniforms: Uniforms::for_program(gl, program),
-                shading: ShadingUniforms::for_program(gl, program),
-                buffer_size: gl.get_uniform_location(program, "buffer_size"),
-                flip: gl.get_uniform_location(program, "flip"),
+                vertex,
+                pipeline,
+                shading: ShadingUniforms::for_program(gl, vertex),
+                buffer_size: gl.get_uniform_location(vertex, "buffer_size"),
+                flip: gl.get_uniform_location(vertex, "flip"),
             })
         }
     }
@@ -2250,10 +2321,7 @@ impl OpenGlRasterizer {
             output,
             textures,
             fragment,
-            VertexSource::Placed {
-                floats,
-                uniforms: self.uniforms.clone(),
-            },
+            VertexSource::Placed { floats },
         )
     }
     fn upload_luts(
@@ -2340,13 +2408,13 @@ impl OpenGlRasterizer {
         unsafe {
             let gl = &self.gl;
             if let Some(location) = &uniforms.light_head {
-                gl.uniform_4_u32_slice(Some(location), &words[0..4]);
+                gl.program_uniform_4_u32_slice(uniforms.program, Some(location), &words[0..4]);
             }
             if let Some(location) = &uniforms.light_flags {
-                gl.uniform_4_u32_slice(Some(location), &words[4..8]);
+                gl.program_uniform_4_u32_slice(uniforms.program, Some(location), &words[4..8]);
             }
             if let Some(location) = &uniforms.light_lookups {
-                gl.uniform_4_u32_slice(Some(location), &words[8..36]);
+                gl.program_uniform_4_u32_slice(uniforms.program, Some(location), &words[8..36]);
             }
             if let Some(location) = &uniforms.light_ambient {
                 let ambient: [f32; 4] = words[36..40]
@@ -2355,7 +2423,7 @@ impl OpenGlRasterizer {
                     .collect::<Vec<_>>()
                     .try_into()
                     .expect("the global ambient is four words");
-                gl.uniform_4_f32_slice(Some(location), &ambient);
+                gl.program_uniform_4_f32_slice(uniforms.program, Some(location), &ambient);
             }
             if let Some(location) = &uniforms.light_data {
                 // each light's slot carries 32 words of float data, then four of
@@ -2368,7 +2436,7 @@ impl OpenGlRasterizer {
                     .flat_map(|light| light[..32].iter())
                     .map(|word| f32::from_bits(*word))
                     .collect();
-                gl.uniform_4_f32_slice(Some(location), &data);
+                gl.program_uniform_4_f32_slice(uniforms.program, Some(location), &data);
             }
             if let Some(location) = &uniforms.light_meta {
                 let mut meta = [0u32; 16];
@@ -2377,7 +2445,7 @@ impl OpenGlRasterizer {
                     pair[0] = words[base + 32];
                     pair[1] = words[base + 33];
                 }
-                gl.uniform_1_u32_slice(Some(location), &meta);
+                gl.program_uniform_1_u32_slice(uniforms.program, Some(location), &meta);
             }
         }
     }
@@ -2537,31 +2605,32 @@ impl OpenGlRasterizer {
             let enabled: [i32; 3] =
                 std::array::from_fn(|unit| textures.units[unit].is_some() as i32);
             if let Some(location) = &uniforms.tex_enabled {
-                gl.uniform_1_i32_slice(Some(location), &enabled);
+                gl.program_uniform_1_i32_slice(uniforms.program, Some(location), &enabled);
             }
             for (unit, setup) in textures.units.iter().enumerate() {
                 let Some(setup) = setup else { continue };
                 if let Some(location) = &uniforms.tex_size[unit] {
-                    gl.uniform_2_f32_slice(
+                    gl.program_uniform_2_f32_slice(
+                        uniforms.program,
                         Some(location),
                         &[setup.width as f32, setup.height as f32],
                     );
                 }
                 if let Some(location) = &uniforms.tex_lod[unit] {
-                    gl.uniform_4_f32_slice(Some(location), &setup.lod);
+                    gl.program_uniform_4_f32_slice(uniforms.program, Some(location), &setup.lod);
                 }
             }
             let wraps: [i32; 3] = std::array::from_fn(|unit| {
                 textures.units[unit].as_ref().map_or(0, |u| u.wrap_s as i32)
             });
             if let Some(location) = &uniforms.tex_wrap_s {
-                gl.uniform_1_i32_slice(Some(location), &wraps);
+                gl.program_uniform_1_i32_slice(uniforms.program, Some(location), &wraps);
             }
             let wraps: [i32; 3] = std::array::from_fn(|unit| {
                 textures.units[unit].as_ref().map_or(0, |u| u.wrap_t as i32)
             });
             if let Some(location) = &uniforms.tex_wrap_t {
-                gl.uniform_1_i32_slice(Some(location), &wraps);
+                gl.program_uniform_1_i32_slice(uniforms.program, Some(location), &wraps);
             }
             let filters: [f32; 6] = std::array::from_fn(|index| {
                 let (unit, side) = (index / 2, index % 2);
@@ -2576,7 +2645,7 @@ impl OpenGlRasterizer {
                 linear as i32 as f32
             });
             if let Some(location) = &uniforms.tex_filter {
-                gl.uniform_2_f32_slice(Some(location), &filters);
+                gl.program_uniform_2_f32_slice(uniforms.program, Some(location), &filters);
             }
             let borders: [f32; 12] = std::array::from_fn(|index| {
                 textures.units[index / 4]
@@ -2584,62 +2653,62 @@ impl OpenGlRasterizer {
                     .map_or(0.0, |u| u.border[index % 4])
             });
             if let Some(location) = &uniforms.tex_border {
-                gl.uniform_4_f32_slice(Some(location), &borders);
+                gl.program_uniform_4_f32_slice(uniforms.program, Some(location), &borders);
             }
             if let Some(location) = &uniforms.tex0_projected {
-                gl.uniform_1_i32(Some(location), textures.texture0_projected as i32);
+                gl.program_uniform_1_i32(uniforms.program, Some(location), textures.texture0_projected as i32);
             }
             if !tev_changed {
                 return;
             }
             let tev = &textures.tev;
             if let Some(location) = &uniforms.tev_active {
-                gl.uniform_1_i32(Some(location), !tev.all_passthrough as i32);
+                gl.program_uniform_1_i32(uniforms.program, Some(location), !tev.all_passthrough as i32);
             }
             let sources: [i32; 18] = tev.color_sources.map(|source| source as i32);
             if let Some(location) = &uniforms.tev_color_sources {
-                gl.uniform_1_i32_slice(Some(location), &sources);
+                gl.program_uniform_1_i32_slice(uniforms.program, Some(location), &sources);
             }
             let sources: [i32; 18] = tev.alpha_sources.map(|source| source as i32);
             if let Some(location) = &uniforms.tev_alpha_sources {
-                gl.uniform_1_i32_slice(Some(location), &sources);
+                gl.program_uniform_1_i32_slice(uniforms.program, Some(location), &sources);
             }
             let operands: [i32; 18] = tev.color_operands.map(|operand| operand as i32);
             if let Some(location) = &uniforms.tev_color_operands {
-                gl.uniform_1_i32_slice(Some(location), &operands);
+                gl.program_uniform_1_i32_slice(uniforms.program, Some(location), &operands);
             }
             let operands: [i32; 18] = tev.alpha_operands.map(|operand| operand as i32);
             if let Some(location) = &uniforms.tev_alpha_operands {
-                gl.uniform_1_i32_slice(Some(location), &operands);
+                gl.program_uniform_1_i32_slice(uniforms.program, Some(location), &operands);
             }
             let ops: [i32; 6] = tev.color_ops.map(|op| op as i32);
             if let Some(location) = &uniforms.tev_color_ops {
-                gl.uniform_1_i32_slice(Some(location), &ops);
+                gl.program_uniform_1_i32_slice(uniforms.program, Some(location), &ops);
             }
             let ops: [i32; 6] = tev.alpha_ops.map(|op| op as i32);
             if let Some(location) = &uniforms.tev_alpha_ops {
-                gl.uniform_1_i32_slice(Some(location), &ops);
+                gl.program_uniform_1_i32_slice(uniforms.program, Some(location), &ops);
             }
             let constants: [f32; 24] =
                 std::array::from_fn(|index| tev.constants[index / 4][index % 4]);
             if let Some(location) = &uniforms.tev_constants {
-                gl.uniform_4_f32_slice(Some(location), &constants);
+                gl.program_uniform_4_f32_slice(uniforms.program, Some(location), &constants);
             }
             if let Some(location) = &uniforms.tev_color_scales {
-                gl.uniform_1_f32_slice(Some(location), &tev.color_scales);
+                gl.program_uniform_1_f32_slice(uniforms.program, Some(location), &tev.color_scales);
             }
             if let Some(location) = &uniforms.tev_alpha_scales {
-                gl.uniform_1_f32_slice(Some(location), &tev.alpha_scales);
+                gl.program_uniform_1_f32_slice(uniforms.program, Some(location), &tev.alpha_scales);
             }
             let passthrough: [i32; 6] = tev.passthrough.map(|flag| flag as i32);
             if let Some(location) = &uniforms.tev_passthrough {
-                gl.uniform_1_i32_slice(Some(location), &passthrough);
+                gl.program_uniform_1_i32_slice(uniforms.program, Some(location), &passthrough);
             }
             if let Some(location) = &uniforms.tev_update_mask {
-                gl.uniform_1_i32(Some(location), tev.update_mask as i32);
+                gl.program_uniform_1_i32(uniforms.program, Some(location), tev.update_mask as i32);
             }
             if let Some(location) = &uniforms.tev_buffer_color {
-                gl.uniform_4_f32_slice(Some(location), &tev.buffer_color);
+                gl.program_uniform_4_f32_slice(uniforms.program, Some(location), &tev.buffer_color);
             }
         }
     }
@@ -3069,6 +3138,8 @@ impl OpenGlRasterizer {
         // the conversion drawn, every size and row the CPU's own engine writes
         unsafe {
             let gl = &self.gl;
+            // the transfer program draws whole, under no pipeline
+            self.pipelines.unbind(gl);
             let uniform =
                 |name: &str| gl.get_uniform_location(self.transfer_program, name);
             gl.use_program(Some(self.transfer_program));
@@ -3129,6 +3200,10 @@ impl OpenGlRasterizer {
             gl.draw_arrays(glow::TRIANGLES, 0, 3);
             gl.bind_vertex_array(None);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            // the pass leaves no program current, or the next draw's pipeline
+            // would not unbind on a driver that keeps the two apart (llvmpipe
+            // ignores a pipeline's unbind while a whole program stays current)
+            gl.use_program(None);
         }
         let surface = self
             .surfaces
@@ -3314,6 +3389,8 @@ impl OpenGlRasterizer {
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::DITHER);
             gl.color_mask(true, true, true, true);
+            // the upright program draws whole, under no pipeline
+            self.pipelines.unbind(gl);
             gl.use_program(Some(self.upright_program));
             gl.bind_vertex_array(Some(self.utility_vertex_array));
             gl.active_texture(glow::TEXTURE0);
@@ -3328,6 +3405,8 @@ impl OpenGlRasterizer {
             gl.bind_vertex_array(None);
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, previous_draw);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous_read);
+            // the pass leaves no program current, like the transfer's does
+            gl.use_program(None);
         }
         let surface = self.surfaces.get_mut(&key)?;
         let picture = surface.picture;
@@ -3506,34 +3585,36 @@ const _: () = assert!(
 );
 
 /// the shading words into a translated vertex stage's uniform arrays, the same
-/// fields the storage block the Vulkan flavor reads holds, in the same order
+/// fields the storage block the Vulkan flavor reads holds, in the same order;
+/// the stage program's own arrays, gone over w/ glProgramUniform
 unsafe fn set_shading_uniforms(gl: &glow::Context, shading: &ShadingUniforms, words: &[u32]) {
     unsafe {
         let floats: Vec<f32> = words[..INTEGER_WORDS]
             .iter()
             .map(|&word| f32::from_bits(word))
             .collect();
-        gl.uniform_4_f32_slice(shading.floats.as_ref(), &floats);
+        gl.program_uniform_4_f32_slice(shading.program, shading.floats.as_ref(), &floats);
         let integers: Vec<i32> = words[INTEGER_WORDS..BOOLS_WORD]
             .iter()
             .map(|&word| word as i32)
             .collect();
-        gl.uniform_4_i32_slice(shading.integers.as_ref(), &integers);
-        gl.uniform_1_u32(shading.bools.as_ref(), words[BOOLS_WORD]);
-        gl.uniform_1_u32_slice(shading.semantics.as_ref(), &words[SEMANTICS_WORDS..DEPTH_MAP_WORDS]);
+        gl.program_uniform_4_i32_slice(shading.program, shading.integers.as_ref(), &integers);
+        gl.program_uniform_1_u32(shading.program, shading.bools.as_ref(), words[BOOLS_WORD]);
+        gl.program_uniform_1_u32_slice(shading.program, shading.semantics.as_ref(), &words[SEMANTICS_WORDS..DEPTH_MAP_WORDS]);
         let map = [
             f32::from_bits(words[DEPTH_MAP_WORDS]),
             f32::from_bits(words[DEPTH_MAP_WORDS + 1]),
             0.0,
             0.0,
         ];
-        gl.uniform_4_f32_slice(shading.depth_map.as_ref(), &map);
+        gl.program_uniform_4_f32_slice(shading.program, shading.depth_map.as_ref(), &map);
         let viewport: Vec<f32> = words[VIEWPORT_WORDS..ATTRIBUTE_WORDS]
             .iter()
             .map(|&word| f32::from_bits(word))
             .collect();
-        gl.uniform_4_f32_slice(shading.viewport.as_ref(), &viewport);
-        gl.uniform_4_u32_slice(
+        gl.program_uniform_4_f32_slice(shading.program, shading.viewport.as_ref(), &viewport);
+        gl.program_uniform_4_u32_slice(
+            shading.program,
             shading.attributes.as_ref(),
             &words[ATTRIBUTE_WORDS..ATTRIBUTE_WORDS + 16 * 4],
         );
@@ -3541,7 +3622,7 @@ unsafe fn set_shading_uniforms(gl: &glow::Context, shading: &ShadingUniforms, wo
             .iter()
             .map(|&word| f32::from_bits(word))
             .collect();
-        gl.uniform_4_f32_slice(shading.defaults.as_ref(), &defaults);
+        gl.program_uniform_4_f32_slice(shading.program, shading.defaults.as_ref(), &defaults);
     }
 }
 
@@ -3640,29 +3721,104 @@ unsafe fn link_program(
     }
 }
 
-/// links a vertex stage compiled fresh w/ a fragment stage compiled once and
-/// shared by every program after it, which each of them skips compiling
-unsafe fn link_program_with(
+/// one stage compiled and linked as its own separable program, the shape a
+/// program pipeline takes its stages from; the fragment uber stage links this
+/// way once and every translated vertex program after it, each on its own
+unsafe fn link_separable_program(
     gl: &glow::Context,
-    vertex_source: &str,
-    fragment: glow::Shader,
+    pipelines: &PipelineGl,
+    kind: u32,
+    source: &str,
 ) -> Result<glow::Program, String> {
     unsafe {
         let program = gl.create_program().map_err(|error| error.to_string())?;
-        let result = (|| {
-            let vertex = compile_stage(gl, glow::VERTEX_SHADER, vertex_source)?;
-            let linked = link_compiled(gl, program, vertex, fragment, vertex_source, FRAGMENT_SHADER);
-            gl.detach_shader(program, vertex);
-            gl.delete_shader(vertex);
-            linked?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            gl.delete_program(program);
-            return Err(error);
+        match link_separable_stage(gl, pipelines, program, kind, source) {
+            Ok(()) => Ok(program),
+            Err(error) => {
+                gl.delete_program(program);
+                Err(error)
+            }
         }
-        Ok(program)
     }
+}
+
+/// the separable flag set, one stage attached and linked; the caller keeps the
+/// program when this answers Ok and lets it go when it does not. The driver's
+/// report of itself and the source on disk when it refuses, so a link the
+/// source survives says what it ran on and what it refused
+unsafe fn link_separable_stage(
+    gl: &glow::Context,
+    pipelines: &PipelineGl,
+    program: glow::Program,
+    kind: u32,
+    source: &str,
+) -> Result<(), String> {
+    unsafe {
+        // separable before the link, the flag a pipeline's stage program keeps
+        pipelines.make_separable(program);
+        let shader = compile_stage(gl, kind, source)?;
+        gl.attach_shader(program, shader);
+        gl.link_program(program);
+        gl.detach_shader(program, shader);
+        gl.delete_shader(shader);
+        if !gl.get_program_link_status(program) {
+            let since = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_millis())
+                .unwrap_or_default();
+            let kind = if kind == glow::VERTEX_SHADER { "vertex" } else { "fragment" };
+            let mut message = format!(
+                "OpenGL program failed to link: {} (GL on {}, {}, {})",
+                gl.get_program_info_log(program),
+                gl.get_parameter_string(glow::VENDOR),
+                gl.get_parameter_string(glow::RENDERER),
+                gl.get_parameter_string(glow::VERSION),
+            );
+            let path = std::env::temp_dir().join(format!("zakuro-link-{since}-{kind}.glsl"));
+            if std::fs::write(&path, source).is_ok() {
+                message.push_str(&format!(", the {kind} shader is at {}", path.display()));
+            }
+            return Err(message);
+        }
+        Ok(())
+    }
+}
+
+/// the pipeline of one vertex stage and the one fragment stage every draw
+/// shares: the vertex program's stage on one side, the fragment program's on
+/// the other, both already separable
+unsafe fn pipeline_for_stages(
+    gl: &glow::Context,
+    pipelines: &PipelineGl,
+    vertex: glow::Program,
+    fragment: glow::Program,
+) -> Result<Pipeline, String> {
+    unsafe {
+        let pipeline = pipelines.create(gl)?;
+        pipelines.use_stage(pipeline, glow::VERTEX_SHADER_BIT, vertex);
+        pipelines.use_stage(pipeline, glow::FRAGMENT_SHADER_BIT, fragment);
+        Ok(pipeline)
+    }
+}
+
+/// the name to pointer loader a glow context came from, kept alongside it so
+/// the separate shader objects' entry points glow does not wrap load off the
+/// same names the context's own functions did
+pub type GlLoader = std::sync::Arc<dyn Fn(&str) -> *const std::ffi::c_void + Send + Sync>;
+
+/// a glow context off a name to pointer loader, w/ the loader itself handed
+/// back, for the shell to keep beside it in the shared context
+pub fn context_from_loader(
+    loader: impl Fn(&str) -> *const std::ffi::c_void + Send + Sync + 'static,
+) -> (std::sync::Arc<glow::Context>, GlLoader) {
+    let shared: GlLoader = std::sync::Arc::new(loader);
+    let gl = std::sync::Arc::new(unsafe {
+        glow::Context::from_loader_function({
+            let shared = shared.clone();
+            move |name| shared(name)
+        })
+    });
+    (gl, shared)
 }
 
 /// makes an OpenGL context for the compile worker's thread, on the same driver
@@ -3670,7 +3826,7 @@ unsafe fn link_program_with(
 /// and hands a clone of it along, the worker calls it once on its own thread
 #[derive(Clone)]
 pub struct CompileContextFactory(
-    pub std::sync::Arc<dyn Fn() -> Result<std::sync::Arc<glow::Context>, String> + Send + Sync>,
+    pub std::sync::Arc<dyn Fn() -> Result<(std::sync::Arc<glow::Context>, GlLoader), String> + Send + Sync>,
 );
 
 impl std::fmt::Debug for CompileContextFactory {
@@ -3679,12 +3835,97 @@ impl std::fmt::Debug for CompileContextFactory {
     }
 }
 
-/// a glow context from a name to pointer loader, what the shell's factory hands back
-pub fn context_from_loader(
-    loader: impl FnMut(&str) -> *const std::ffi::c_void,
-) -> std::sync::Arc<glow::Context> {
-    std::sync::Arc::new(unsafe { glow::Context::from_loader_function(loader) })
+/// the separate shader objects' entry points glow does not wrap, loaded off the
+/// same loader the glow context came from: a program pipeline is what binds
+/// the one fragment stage's program to a vertex stage's program of its own per
+/// translated program, so the driver's link of the uber fragment shader runs
+/// once instead of once a program
+struct PipelineGl {
+    /// marks a program separable, before its link or its binary's load, so a
+    /// pipeline may take one stage of it
+    program_parameter_i: unsafe extern "system" fn(std::ffi::c_uint, std::ffi::c_uint, std::ffi::c_int),
+    create_program_pipelines: unsafe extern "system" fn(std::ffi::c_int, *mut std::ffi::c_uint),
+    delete_program_pipelines: unsafe extern "system" fn(std::ffi::c_int, *const std::ffi::c_uint),
+    bind_program_pipeline: unsafe extern "system" fn(std::ffi::c_uint),
+    use_program_stages: unsafe extern "system" fn(std::ffi::c_uint, std::ffi::c_uint, std::ffi::c_uint),
 }
+
+impl PipelineGl {
+    /// the five names off the loader, all core since GL 4.1 which the
+    /// rasterizer's 4.3 floor is already past
+    fn load(loader: &GlLoader) -> Result<Self, String> {
+        let find = |name: &str| -> Result<*const std::ffi::c_void, String> {
+            let pointer = loader(name);
+            if pointer.is_null() {
+                return Err(format!("the driver does not offer {name}, which separate shader stages need"));
+            }
+            Ok(pointer)
+        };
+        unsafe {
+            Ok(Self {
+                program_parameter_i: std::mem::transmute(find("glProgramParameteri")?),
+                create_program_pipelines: std::mem::transmute(find("glCreateProgramPipelines")?),
+                delete_program_pipelines: std::mem::transmute(find("glDeleteProgramPipelines")?),
+                bind_program_pipeline: std::mem::transmute(find("glBindProgramPipeline")?),
+                use_program_stages: std::mem::transmute(find("glUseProgramStages")?),
+            })
+        }
+    }
+
+    /// marks the program separable before it links or takes a binary, so the
+    /// pipeline can take one stage of it and the binary keeps the flag
+    unsafe fn make_separable(&self, program: glow::Program) {
+        unsafe {
+            (self.program_parameter_i)(program.0.get(), glow::PROGRAM_SEPARABLE, 1);
+        }
+    }
+
+    /// an empty pipeline, the stages bound by use_program_stages after
+    unsafe fn create(&self, gl: &glow::Context) -> Result<Pipeline, String> {
+        unsafe {
+            let mut name = 0u32;
+            (self.create_program_pipelines)(1, &mut name);
+            u32::try_from(name)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .map(Pipeline)
+                .ok_or_else(|| "the driver made no program pipeline".to_owned())
+        }
+    }
+
+    /// binds a pipeline for the draws that follow, none so glUseProgram's own
+    /// whole programs run again (the presenter draws its screens that way)
+    unsafe fn bind(&self, gl: &glow::Context, pipeline: Pipeline) {
+        unsafe {
+            (self.bind_program_pipeline)(pipeline.0.get());
+        }
+    }
+
+    /// binds no pipeline, the whole programs of glUseProgram drawing again
+    unsafe fn unbind(&self, gl: &glow::Context) {
+        unsafe {
+            (self.bind_program_pipeline)(0);
+        }
+    }
+
+    /// puts one stage's program on the pipeline, the vertex and the fragment
+    /// each once, their own programs staying free of each other
+    unsafe fn use_stage(&self, pipeline: Pipeline, stage: u32, program: glow::Program) {
+        unsafe {
+            (self.use_program_stages)(pipeline.0.get(), stage, program.0.get());
+        }
+    }
+
+    unsafe fn delete(&self, gl: &glow::Context, pipeline: Pipeline) {
+        unsafe {
+            (self.delete_program_pipelines)(1, &pipeline.0.get().to_owned() as *const u32);
+        }
+    }
+}
+
+/// a program pipeline's name, the glow-less kind the shim carries
+#[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
+struct Pipeline(std::num::NonZeroU32);
 
 /// one translated vertex program for the worker, w/ the words it came from for
 /// a slow compile's dump
@@ -3777,8 +4018,8 @@ fn worker_loop(
     cache_dir: Option<std::path::PathBuf>,
 ) {
     // the context is made here, on this thread, where it stays current
-    let gl = match (factory.0)() {
-        Ok(gl) => gl,
+    let (gl, loader) = match (factory.0)() {
+        Ok((gl, loader)) => (gl, loader),
         Err(error) => {
             *shared.broken.lock().unwrap() = Some(error.clone());
             // nothing can compile now, so the queued programs fail w/ the
@@ -3787,6 +4028,20 @@ fn worker_loop(
             let mut queue = shared.queue.lock().unwrap();
             for job in queue.drain(..) {
                 done.push((job.key, Err(format!("the compile context would not start, {error}"))));
+            }
+            return;
+        }
+    };
+    // the vertex stage's program is made separable here, which the pipeline
+    // calls glow does not wrap name off this thread's own loader
+    let pipelines = match PipelineGl::load(&loader) {
+        Ok(pipelines) => pipelines,
+        Err(error) => {
+            *shared.broken.lock().unwrap() = Some(error.clone());
+            let mut done = shared.done.lock().unwrap();
+            let mut queue = shared.queue.lock().unwrap();
+            for job in queue.drain(..) {
+                done.push((job.key, Err(error.clone())));
             }
             return;
         }
@@ -3805,7 +4060,7 @@ fn worker_loop(
             }
         };
         let key = job.key;
-        let outcome = unsafe { compile_off_thread(&gl, &job, cache_dir.as_deref()) };
+        let outcome = unsafe { compile_off_thread(&gl, &pipelines, &job, cache_dir.as_deref()) };
         shared.done.lock().unwrap().push((key, outcome));
         if shared.stopping.load(std::sync::atomic::Ordering::Relaxed) {
             return;
@@ -3818,6 +4073,7 @@ fn worker_loop(
 /// once, so a report can say what took so long
 unsafe fn compile_off_thread(
     gl: &glow::Context,
+    pipelines: &PipelineGl,
     job: &CompileJob,
     cache_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
@@ -3852,63 +4108,48 @@ unsafe fn compile_off_thread(
             }
         })
     };
-    let outcome = unsafe { compile_program_whole(gl, job, cache_dir) };
+    let outcome = unsafe { compile_vertex_whole(gl, pipelines, job, cache_dir) };
     still.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = watcher.join();
     outcome
 }
 
-/// the worker's own copy of both stages, linked whole; the program itself is
-/// let go of here, the binary it kept is what the draws load
-unsafe fn compile_program_whole(
+/// the worker's own copy of the vertex stage alone, linked as its own separable
+/// program; the fragment stage is no part of it, so the driver's compile of it
+/// runs once for the whole process and never once a program. The program
+/// itself is let go of here, the binary it kept is what the draws load
+unsafe fn compile_vertex_whole(
     gl: &glow::Context,
+    pipelines: &PipelineGl,
     job: &CompileJob,
     cache_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
     unsafe {
-        let program = gl.create_program().map_err(|error| error.to_string())?;
-        let result = (|| {
-            let vertex = compile_stage(gl, glow::VERTEX_SHADER, &job.vertex_source)?;
-            let fragment = match compile_stage(gl, glow::FRAGMENT_SHADER, FRAGMENT_SHADER) {
-                Ok(fragment) => fragment,
-                Err(error) => {
-                    gl.delete_shader(vertex);
-                    return Err(error);
-                }
-            };
-            let linked = link_compiled(gl, program, vertex, fragment, &job.vertex_source, FRAGMENT_SHADER);
-            gl.detach_shader(program, vertex);
-            gl.delete_shader(vertex);
-            gl.detach_shader(program, fragment);
-            gl.delete_shader(fragment);
-            linked?;
-            // a binary the driver would not give cannot be loaded later, so
-            // the outcome says so and the program keeps to the CPU instead of
-            // every run compiling it again for nothing
-            let cache = ProgramCache { dir: cache_dir.map(std::path::Path::to_path_buf) };
-            if !cache.keep(gl, job.cache_key, program) {
-                return Err("the driver would not give the program's binary, so it cannot be kept".to_owned());
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            gl.delete_program(program);
-            return Err(error);
-        }
+        let program = link_separable_program(gl, pipelines, glow::VERTEX_SHADER, &job.vertex_source)?;
+        // a binary the driver would not give cannot be loaded later, so the
+        // outcome says so and the program keeps to the CPU instead of every
+        // run compiling it again for nothing
+        let cache = ProgramCache { dir: cache_dir.map(std::path::Path::to_path_buf) };
+        let kept = cache.keep(gl, job.cache_key, program);
         gl.delete_program(program);
+        if !kept {
+            return Err("the driver would not give the program's binary, so it cannot be kept".to_owned());
+        }
         Ok(())
     }
 }
 
-/// what a compiled program goes by between runs: its two sources and the
-/// driver that compiled them, so a driver's update compiles everything again
-/// instead of loading what it cannot read
-fn program_cache_key(vertex_source: &str, fragment_source: &str, gl: &glow::Context) -> u64 {
+/// what a compiled stage goes by between runs: its own source and the driver
+/// that compiled it, so a driver's update compiles everything again instead of
+/// loading what it cannot read. Each stage has its own key now that the stages
+/// link apart: a fragment stage changed does not throw the vertex programs'
+/// kept binaries away, what the whole program links' keys did
+fn program_cache_key(source: &str, gl: &glow::Context) -> u64 {
     let (version, renderer) = unsafe {
         (gl.get_parameter_string(glow::VERSION), gl.get_parameter_string(glow::RENDERER))
     };
     let mut hash = 0u64;
-    let parts: [&str; 4] = [vertex_source, fragment_source, &version, &renderer];
+    let parts: [&str; 3] = [source, &version, &renderer];
     for part in parts {
         for chunk in part.as_bytes().as_chunks::<8>().0 {
             hash = cache_hash_mix(hash, u64::from_le_bytes(*chunk));
@@ -3923,10 +4164,10 @@ fn cache_hash_mix(hash: u64, word: u64) -> u64 {
     (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95)
 }
 
-/// the driver's compiled programs kept between runs, one file each, named by
-/// the program's sources and the driver: a program the driver compiles slow
-/// (Intel's Gen8 GL ones run seconds a piece, and a game runs dozens) compiles
-/// on a machine once instead of every time the game starts
+/// the driver's compiled stages kept between runs, one file each, named by the
+/// stage's own source and the driver: a stage the driver compiles slow (the
+/// uber fragment one first of all) compiles on a machine once instead of every
+/// time the game starts
 struct ProgramCache {
     dir: Option<std::path::PathBuf>,
 }
@@ -3952,8 +4193,11 @@ impl ProgramCache {
     }
 
     /// a program made live again from its cached binary, none when there is no
-    /// file, it reads as garbage, or the driver refuses it
-    unsafe fn load(&self, gl: &glow::Context, key: u64) -> Option<glow::Program> {
+    /// file, it reads as garbage, or the driver refuses it. The program is
+    /// marked separable before the load, the flag a pipeline's stage program
+    /// has to keep: the binary may carry the flag itself, but a driver that
+    /// does not restore it would refuse the program at the pipeline otherwise
+    unsafe fn load(&self, gl: &glow::Context, key: u64, pipelines: &PipelineGl) -> Option<glow::Program> {
         let path = self.dir.as_ref()?.join(format!("{key:016x}.bin"));
         let bytes = std::fs::read(&path).ok()?;
         let Some((format, body)) = program_file_binary(&bytes) else {
@@ -3963,6 +4207,7 @@ impl ProgramCache {
         };
         let program = gl.create_program().ok()?;
         unsafe {
+            pipelines.make_separable(program);
             gl.program_binary(program, &glow::ProgramBinary { buffer: body.to_vec(), format });
             // a load the driver only promises b4 it runs the link status says done
             let good = gl.get_program_link_status(program);

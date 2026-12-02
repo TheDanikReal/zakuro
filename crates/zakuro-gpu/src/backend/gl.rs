@@ -130,6 +130,9 @@ struct GlOverlay {
 
 pub struct GlPresenter {
     gl: Arc<glow::Context>,
+    /// the loader the glow context came from, handed to the rasterizer w/ the
+    /// shared context, which loads the program pipelines' entry points by it
+    loader: crate::raster::opengl::GlLoader,
     program: glow::Program,
     /// what draws the top screen's two pictures in one, for 3D
     stereo_program: glow::Program,
@@ -158,10 +161,16 @@ impl GlPresenter {
     ///
     /// a current OpenGL 3.3 context must be bound on this thread
     pub unsafe fn new(
-        loader: impl FnMut(&str) -> *const std::ffi::c_void,
+        loader: impl Fn(&str) -> *const std::ffi::c_void + Send + Sync + 'static,
         window: (u32, u32),
     ) -> Result<GlPresenter, PresentError> {
-        let gl = Arc::new(unsafe { glow::Context::from_loader_function(loader) });
+        let shared_loader: crate::raster::opengl::GlLoader = Arc::new(loader);
+        let gl = Arc::new(unsafe {
+            glow::Context::from_loader_function({
+                let shared_loader = shared_loader.clone();
+                move |name| shared_loader(name)
+            })
+        });
 
         let version = unsafe { gl.get_parameter_string(glow::VERSION) };
         let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
@@ -205,6 +214,7 @@ impl GlPresenter {
         let overlay = unsafe { GlOverlay::new(&gl)? };
         Ok(GlPresenter {
             gl,
+            loader: shared_loader,
             program,
             stereo_program,
             vertex_array,
@@ -223,7 +233,10 @@ impl GlPresenter {
     }
 
     pub fn shared_context(&self) -> crate::SharedOpenGlContext {
-        crate::SharedOpenGlContext(self.gl.clone())
+        crate::SharedOpenGlContext {
+            gl: self.gl.clone(),
+            loader: self.loader.clone(),
+        }
     }
 
     fn upload(&mut self, index: usize, image: &ScreenImage<'_>) {

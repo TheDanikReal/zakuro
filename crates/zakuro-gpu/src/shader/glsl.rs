@@ -153,6 +153,8 @@ struct Translator<'a> {
     runs: BTreeMap<u32, Run>,
     /// the input registers the reachable code reads
     read: u16,
+    /// whether any uniform read goes thru an addr register, which alone needs the bounds-checked read
+    indexed_uniforms: bool,
 }
 
 impl<'a> Translator<'a> {
@@ -171,7 +173,66 @@ impl<'a> Translator<'a> {
             })
             .collect();
         let runs = reachable(ops, &starts(ops, entry, flows), entry)?;
-        Ok(Translator { ops, packed: program.inputs, entry, runs, read: 0 })
+        // what the reachable code reads, worked out once, the same instructions
+        // the emissions would touch: the packed input registers, and whether any
+        // uniform read goes thru an addr register
+        let mut read = 0u16;
+        let mut indexed_uniforms = false;
+        for run in runs.values() {
+            for address in &run.body {
+                let op = &ops[*address as usize];
+                let sources = match op.opcode {
+                    OpCode::Mad | OpCode::MadI => 3,
+                    OpCode::Add
+                    | OpCode::Dp3
+                    | OpCode::Dp4
+                    | OpCode::Dph
+                    | OpCode::DphI
+                    | OpCode::Dst
+                    | OpCode::DstI
+                    | OpCode::Mul
+                    | OpCode::Sge
+                    | OpCode::SgeI
+                    | OpCode::Slt
+                    | OpCode::SltI
+                    | OpCode::Max
+                    | OpCode::Min
+                    | OpCode::Cmp => 2,
+                    OpCode::Ex2
+                    | OpCode::Lg2
+                    | OpCode::LitP
+                    | OpCode::Flr
+                    | OpCode::Rcp
+                    | OpCode::Rsq
+                    | OpCode::Mov
+                    | OpCode::Mova => 1,
+                    _ => continue,
+                };
+                let mask = mask(op.mask);
+                let effect = match op.opcode {
+                    OpCode::Mova => op.mask & 0b1100 != 0,
+                    OpCode::Cmp | OpCode::LitP => true,
+                    _ => !mask.is_empty(),
+                };
+                if !effect {
+                    continue;
+                }
+                for source in &op.sources[..sources] {
+                    if source.register < 0x10 && program.inputs & (1 << source.register) != 0 {
+                        read |= 1 << source.register;
+                    }
+                    indexed_uniforms |= source.register >= 0x20 && source.index != 0;
+                }
+            }
+        }
+        Ok(Translator {
+            ops,
+            packed: program.inputs,
+            entry,
+            runs,
+            read,
+            indexed_uniforms,
+        })
     }
 
     /// is anything reachable a flow instruction, that needs the block stack, otherwise the program runs straight to its end
@@ -205,10 +266,131 @@ impl<'a> Translator<'a> {
 
     /// the shade.vert flavor: its outputs and its depth mapped by the depth map
     #[cfg(feature = "vulkan")]
-    fn shader(self, semantics: &[u32; SEMANTICS]) -> String {
+    fn shader(mut self, semantics: &[u32; SEMANTICS]) -> String {
+        match Structured::new(&self).emit() {
+            Ok((functions, body, done_used)) => {
+                let mut out = String::with_capacity(body.len() + functions.len() + 8192);
+                out.push_str(&header(self.read != 0, self.indexed_uniforms));
+                out.push_str(&self.structured_run(&functions, &body, done_used));
+                out.push_str("void main() {\n");
+                out.push_str("    for (int i = 0; i < 16; i++) {\n");
+                out.push_str("        temps[i] = vec4(0.0, 0.0, 0.0, 1.0);\n");
+                out.push_str("        outputs[i] = vec4(0.0);\n");
+                out.push_str("    }\n");
+                out.push_str(&structured_state(done_used));
+                let component = |which: usize, missing: &str| semantic(semantics[which], missing);
+                let vector = |range: std::ops::Range<usize>, missing: &str| {
+                    range
+                        .map(|which| component(which, missing))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let _ = writeln!(out, "    vec4 position = vec4({});", vector(0..4, "0.0"));
+                out.push_str(EPILOGUE);
+                let _ = writeln!(out, "    out_color = vec4({});", vector(4..8, "1.0"));
+                let _ = writeln!(out, "    out_texcoords01 = vec4({});", vector(8..12, "0.0"));
+                let _ = writeln!(out, "    out_texcoord2 = vec2({});", vector(12..14, "0.0"));
+                out.push_str(
+                    "    out_depth = position.z / position.w * depth_map.x + depth_map.y;\n",
+                );
+                let _ = writeln!(out, "    out_quaternion = vec4({});", vector(14..18, "0.0"));
+                out.push_str("}\n");
+                out
+            }
+            Err(_) => self.machine(semantics),
+        }
+    }
+
+    /// the OpenGL rasterizer's flavor: the varyings its uber fragment shader
+    /// reads, the depth left raw for the fragment's own scale and offset, and
+    /// the position placed like to_screen places it, an upside down buffer's
+    /// rows flipped here, z kept in the PICA's -w..0, which GL's own clip and
+    /// the fragment's near-side discard cut to the volume the PICA draws
+    fn shader_gl(mut self, semantics: &[u32; SEMANTICS]) -> String {
+        match Structured::new(&self).emit() {
+            Ok((functions, body, done_used)) => {
+                let mut out = String::with_capacity(body.len() + functions.len() + 8192);
+                out.push_str(&header_gl(self.read != 0, self.indexed_uniforms));
+                out.push_str(&self.structured_run(&functions, &body, done_used));
+                out.push_str("void main() {\n");
+                out.push_str("    for (int i = 0; i < 16; i++) {\n");
+                out.push_str("        temps[i] = vec4(0.0, 0.0, 0.0, 1.0);\n");
+                out.push_str("        outputs[i] = vec4(0.0);\n");
+                out.push_str("    }\n");
+                out.push_str(&structured_state(done_used));
+                let component = |which: usize, missing: &str| semantic(semantics[which], missing);
+                let vector = |range: std::ops::Range<usize>, missing: &str| {
+                    range
+                        .map(|which| component(which, missing))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let _ = writeln!(out, "    vec4 position = vec4({});", vector(0..4, "0.0"));
+                out.push_str(EPILOGUE_GL);
+                let _ = writeln!(out, "    vertex_color = vec4({});", vector(4..8, "1.0"));
+                let _ = writeln!(
+                    out,
+                    "    uv0 = vec2({}, {});",
+                    component(8, "0.0"),
+                    component(9, "0.0")
+                );
+                let _ = writeln!(
+                    out,
+                    "    uv1 = vec2({}, {});",
+                    component(10, "0.0"),
+                    component(11, "0.0")
+                );
+                let _ = writeln!(
+                    out,
+                    "    uv2 = vec2({}, {});",
+                    component(12, "0.0"),
+                    component(13, "0.0")
+                );
+                let _ = writeln!(out, "    pica_depth = position.z / position.w;");
+                let _ = writeln!(out, "    pica_inverse_w = 1.0 / position.w;");
+                let _ = writeln!(out, "    q0 = {};", component(21, "1.0"));
+                let _ = writeln!(out, "    quaternion = vec4({});", vector(14..18, "0.0"));
+                let _ = writeln!(out, "    view = vec3({});", vector(18..21, "0.0"));
+                out.push_str("}\n");
+                out
+            }
+            // the machine, for the programs whose flow no tree carries
+            Err(_) => self.machine_gl(semantics),
+        }
+    }
+
+    /// everything before main() for the structured flavor: the globals the budget
+    /// and done ride in, the inputs the code reads, the subroutines, and run()
+    /// w/ the inputs filled in — the input registers are globals like shade.vert
+    /// keeps them, the subroutines' bodies reading them like run() does
+    fn structured_run(&self, functions: &str, body: &str, done_used: bool) -> String {
+        let mut out = String::with_capacity(body.len() + functions.len() + 512);
+        out.push_str("\nuint budget;\n");
+        if done_used {
+            out.push_str("bool done;\n");
+        }
+        for register in (0..16).filter(|register| self.read & (1 << register) != 0) {
+            let _ = writeln!(out, "vec4 v{register};");
+        }
+        out.push('\n');
+        out.push_str(functions);
+        out.push_str("void run() {\n");
+        // the inputs the code reads, each worked out once from the arrays like the draw's attributes say
+        for register in (0..16).filter(|register| self.read & (1 << register) != 0) {
+            let _ = writeln!(out, "    v{register} = input_register({register}u);");
+        }
+        out.push_str(body);
+        out.push_str("}\n\n");
+        out
+    }
+
+    /// the machine the structured translation falls back on, shade.vert's own shape
+    #[cfg(feature = "vulkan")]
+    fn machine(mut self, semantics: &[u32; SEMANTICS]) -> String {
+        let (needs_inputs, needs_uniform_at) = (self.read != 0, self.indexed_uniforms);
         let (run, flows) = self.run();
         let mut out = String::with_capacity(run.len() + 8192);
-        out.push_str(&header());
+        out.push_str(&header(needs_inputs, needs_uniform_at));
         out.push_str(&run);
         out.push_str("void main() {\n");
         out.push_str("    for (int i = 0; i < 16; i++) {\n");
@@ -223,7 +405,10 @@ impl<'a> Translator<'a> {
         out.push_str("    run();\n");
         let component = |which: usize, missing: &str| semantic(semantics[which], missing);
         let vector = |range: std::ops::Range<usize>, missing: &str| {
-            range.map(|which| component(which, missing)).collect::<Vec<_>>().join(", ")
+            range
+                .map(|which| component(which, missing))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let _ = writeln!(out, "    vec4 position = vec4({});", vector(0..4, "0.0"));
         out.push_str(EPILOGUE);
@@ -232,20 +417,23 @@ impl<'a> Translator<'a> {
         let _ = writeln!(out, "    out_texcoord2 = vec2({});", vector(12..14, "0.0"));
         out.push_str("    out_depth = position.z / position.w * depth_map.x + depth_map.y;\n");
         let _ = writeln!(out, "    out_quaternion = vec4({});", vector(14..18, "0.0"));
-        let _ = writeln!(out, "    out_view = vec4({}, {});", vector(18..21, "0.0"), component(21, "1.0"));
+        let _ = writeln!(
+            out,
+            "    out_view = vec4({}, {});",
+            vector(18..21, "0.0"),
+            component(21, "1.0")
+        );
         out.push_str("}\n");
         out
     }
 
-    /// the OpenGL rasterizer's flavor: the varyings its uber fragment shader
-    /// reads, the depth left raw for the fragment's own scale and offset, and
-    /// the position placed like to_screen places it, an upside down buffer's
-    /// rows flipped here, z kept in the PICA's -w..0, which GL's own clip and
-    /// the fragment's near-side discard cut to the volume the PICA draws
-    fn shader_gl(self, semantics: &[u32; SEMANTICS]) -> String {
+    /// the machine the structured translation falls back on, the interpreter's
+    /// own shape, the run picked by addr and the block stack between the runs
+    fn machine_gl(mut self, semantics: &[u32; SEMANTICS]) -> String {
+        let (needs_inputs, needs_uniform_at) = (self.read != 0, self.indexed_uniforms);
         let (run, flows) = self.run();
         let mut out = String::with_capacity(run.len() + 8192);
-        out.push_str(&header_gl());
+        out.push_str(&header_gl(needs_inputs, needs_uniform_at));
         out.push_str(&run);
         out.push_str("void main() {\n");
         out.push_str("    for (int i = 0; i < 16; i++) {\n");
@@ -260,14 +448,32 @@ impl<'a> Translator<'a> {
         out.push_str("    run();\n");
         let component = |which: usize, missing: &str| semantic(semantics[which], missing);
         let vector = |range: std::ops::Range<usize>, missing: &str| {
-            range.map(|which| component(which, missing)).collect::<Vec<_>>().join(", ")
+            range
+                .map(|which| component(which, missing))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         let _ = writeln!(out, "    vec4 position = vec4({});", vector(0..4, "0.0"));
         out.push_str(EPILOGUE_GL);
         let _ = writeln!(out, "    vertex_color = vec4({});", vector(4..8, "1.0"));
-        let _ = writeln!(out, "    uv0 = vec2({}, {});", component(8, "0.0"), component(9, "0.0"));
-        let _ = writeln!(out, "    uv1 = vec2({}, {});", component(10, "0.0"), component(11, "0.0"));
-        let _ = writeln!(out, "    uv2 = vec2({}, {});", component(12, "0.0"), component(13, "0.0"));
+        let _ = writeln!(
+            out,
+            "    uv0 = vec2({}, {});",
+            component(8, "0.0"),
+            component(9, "0.0")
+        );
+        let _ = writeln!(
+            out,
+            "    uv1 = vec2({}, {});",
+            component(10, "0.0"),
+            component(11, "0.0")
+        );
+        let _ = writeln!(
+            out,
+            "    uv2 = vec2({}, {});",
+            component(12, "0.0"),
+            component(13, "0.0")
+        );
         let _ = writeln!(out, "    pica_depth = position.z / position.w;");
         let _ = writeln!(out, "    pica_inverse_w = 1.0 / position.w;");
         let _ = writeln!(out, "    q0 = {};", component(21, "1.0"));
@@ -404,12 +610,13 @@ impl<'a> Translator<'a> {
     }
 
     /// an arithmetic instruction, like shade.vert's arithmetic and multiply_add do it, all its sources read b4 anything gets written
-    fn instruction(&mut self, out: &mut String, at: u32, indent: &str) {
+    fn instruction(&self, out: &mut String, at: u32, indent: &str) {
         use OpCode::*;
-        let op = self.ops[at as usize];
+        let op = &self.ops[at as usize];
         let sources = match op.opcode {
             Mad | MadI => 3,
-            Add | Dp3 | Dp4 | Dph | DphI | Dst | DstI | Mul | Sge | SgeI | Slt | SltI | Max | Min | Cmp => 2,
+            Add | Dp3 | Dp4 | Dph | DphI | Dst | DstI | Mul | Sge | SgeI | Slt | SltI | Max
+            | Min | Cmp => 2,
             Ex2 | Lg2 | LitP | Flr | Rcp | Rsq | Mov | Mova => 1,
             // nop, emits and the encodings that do nothing
             _ => return,
@@ -423,37 +630,65 @@ impl<'a> Translator<'a> {
         if !effect {
             return;
         }
+        // the sources on one line, what they make of each other on the next, the
+        // braces around keep the names from reaching past the instruction
         let _ = writeln!(out, "{indent}{{");
-        for (name, source) in ["a", "b", "c"].iter().zip(&op.sources[..sources]) {
-            let value = self.operand(source);
-            let _ = writeln!(out, "{indent}    vec4 {name} = {value};");
+        let mut declared = String::from("vec4 ");
+        for position in 0..sources {
+            let value = self.operand(&op.sources[position]);
+            let _ = write!(
+                declared,
+                "{}{} = {value}",
+                if position == 0 { "" } else { ", " },
+                ["a", "b", "c"][position]
+            );
         }
-        let result = match op.opcode {
-            Add => "a + b".to_owned(),
-            Dp3 => "vec4(dot3(a, b))".to_owned(),
-            Dp4 => "vec4(dot4(a, b))".to_owned(),
+        let _ = writeln!(out, "{indent}    {declared};");
+        let destination = register(op.destination);
+        // the whole register when the mask leaves nothing out, the masked
+        // components at once otherwise, the others keeping their values, and
+        // nothing at all when the mask is empty, the condition the only effect
+        let masked = |out: &mut String, expr: &str| {
+            if mask.is_empty() {
+                return;
+            }
+            if mask.len() == 4 {
+                let _ = writeln!(out, "{indent}    {destination} = {expr};");
+            } else {
+                let _ = writeln!(out, "{indent}    vec4 result = {expr};");
+                let _ = writeln!(out, "{indent}    {destination}.{mask} = result.{mask};");
+            }
+        };
+        match op.opcode {
+            Add => masked(out, "a + b"),
+            Dp3 => masked(out, "vec4(dot3(a, b))"),
+            Dp4 => masked(out, "vec4(dot4(a, b))"),
             // the first source's w taken as one
-            Dph | DphI => "vec4(dot3(a, b) + b.w)".to_owned(),
-            Dst | DstI => "vec4(1.0, multiply(a.y, b.y), a.z, b.w)".to_owned(),
-            Ex2 => "vec4(exp2(a.x))".to_owned(),
-            Lg2 => "vec4(log2(a.x))".to_owned(),
+            Dph | DphI => masked(out, "vec4(dot3(a, b) + b.w)"),
+            Dst | DstI => masked(out, "vec4(1.0, multiply(a.y, b.y), a.z, b.w)"),
+            Ex2 => masked(out, "vec4(exp2(a.x))"),
+            Lg2 => masked(out, "vec4(log2(a.x))"),
             LitP => {
                 let _ = writeln!(out, "{indent}    condition = bvec2(a.x >= 0.0, a.w >= 0.0);");
-                "vec4(max(a.x, 0.0), clamp(a.y, -127.9961, 127.9961), 0.0, max(a.w, 0.0))".to_owned()
+                masked(out, "vec4(max(a.x, 0.0), clamp(a.y, -127.9961, 127.9961), 0.0, max(a.w, 0.0))")
             }
-            Mul => "multiply4(a, b)".to_owned(),
-            Sge | SgeI => "vec4(greaterThanEqual(a, b))".to_owned(),
-            Slt | SltI => "vec4(lessThan(a, b))".to_owned(),
-            Flr => "floor(a)".to_owned(),
+            Mul => masked(out, "multiply4(a, b)"),
+            Sge | SgeI => masked(out, "vec4(greaterThanEqual(a, b))"),
+            Slt | SltI => masked(out, "vec4(lessThan(a, b))"),
+            Flr => masked(out, "floor(a)"),
             // NaN acting like on hardware, max(0, NaN) is NaN but max(NaN, 0) is 0
-            Max => "vec4(a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z, a.w > b.w ? a.w : b.w)"
-                .to_owned(),
-            Min => "vec4(a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z, a.w < b.w ? a.w : b.w)"
-                .to_owned(),
-            Rcp => "vec4(1.0 / a.x)".to_owned(),
-            Rsq => "vec4(1.0 / sqrt(a.x))".to_owned(),
-            Mov => "a".to_owned(),
-            Mad | MadI => "multiply4(a, b) + c".to_owned(),
+            Max => masked(
+                out,
+                "vec4(a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z, a.w > b.w ? a.w : b.w)",
+            ),
+            Min => masked(
+                out,
+                "vec4(a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z, a.w < b.w ? a.w : b.w)",
+            ),
+            Rcp => masked(out, "vec4(1.0 / a.x)"),
+            Rsq => masked(out, "vec4(1.0 / sqrt(a.x))"),
+            Mov => masked(out, "a"),
+            Mad | MadI => masked(out, "multiply4(a, b) + c"),
             Mova => {
                 if op.mask & 0b1000 != 0 {
                     let _ = writeln!(out, "{indent}    address.x = to_int(a.x);");
@@ -461,40 +696,25 @@ impl<'a> Translator<'a> {
                 if op.mask & 0b0100 != 0 {
                     let _ = writeln!(out, "{indent}    address.y = to_int(a.y);");
                 }
-                let _ = writeln!(out, "{indent}}}");
-                return;
             }
             Cmp => {
                 let [x, y] = op.instruction.compare_modes();
                 let (x, y) = (compare(x, "a.x", "b.x"), compare(y, "a.y", "b.y"));
                 let _ = writeln!(out, "{indent}    condition = bvec2({x}, {y});");
-                let _ = writeln!(out, "{indent}}}");
-                return;
             }
             _ => unreachable!("every opcode with sources has a result"),
-        };
-        let destination = register(op.destination);
-        if mask.len() == 4 {
-            let _ = writeln!(out, "{indent}    {destination} = {result};");
-        } else if !mask.is_empty() {
-            // a component at a time, the others keep their values
-            let _ = writeln!(out, "{indent}    vec4 result = {result};");
-            for component in mask.chars() {
-                let _ = writeln!(out, "{indent}    {destination}.{component} = result.{component};");
-            }
         }
         let _ = writeln!(out, "{indent}}}");
     }
 
     /// a source's value w/ its swizzle and negation, like shade.vert's source and operand read it
-    fn operand(&mut self, operand: &Operand) -> String {
+    fn operand(&self, operand: &Operand) -> String {
         let register = operand.register;
         let value = if register < 0x10 {
             if self.packed & (1 << register) == 0 {
                 // nothing packed for it, shade.vert reads zero
                 "vec4(0.0)".to_owned()
             } else {
-                self.read |= 1 << register;
                 format!("v{register}")
             }
         } else if register < 0x20 {
@@ -503,19 +723,432 @@ impl<'a> Translator<'a> {
             let uniform = register - 0x20;
             match operand.index {
                 0 => format!("floats[{uniform}]"),
-                index => format!("uniform_at({uniform} + address.{})", ["x", "y", "z"][(index as usize - 1).min(2)]),
+                index => format!(
+                    "uniform_at({uniform} + address.{})",
+                    ["x", "y", "z"][(index as usize - 1).min(2)]
+                ),
             }
         };
         let swizzled = if operand.swizzle == [0, 1, 2, 3] {
             value
         } else {
-            let swizzle: String = operand.swizzle.iter().map(|&component| b"xyzw"[component as usize & 3] as char).collect();
+            let swizzle: String = operand
+                .swizzle
+                .iter()
+                .map(|&component| b"xyzw"[component as usize & 3] as char)
+                .collect();
             format!("{value}.{swizzle}")
         };
         if operand.negate {
             format!("-{swizzled}")
         } else {
             swizzled
+        }
+    }
+}
+
+/// what pushed a block the structured walk keeps: a loop, which a break can end;
+/// a call, under which a subroutine's own blocks sit; an if, for the rest
+#[derive(Clone, Copy, PartialEq)]
+enum BlockKind {
+    Call,
+    If,
+    Loop,
+}
+
+#[derive(Clone, Copy)]
+struct OpenBlock {
+    kind: BlockKind,
+}
+
+/// how a region's walk ended
+#[derive(Clone, Copy, PartialEq)]
+enum Halt {
+    /// execution reached the region's end addr, whoever emitted the region takes it from there
+    Boundary,
+    /// an end instruction stopped the program, the code holds the return for it
+    Finished,
+    /// a break left the loop this region sits in
+    Broke,
+}
+
+/// what a flow instruction inside a region leaves the walk w/
+enum FlowHalt {
+    /// the walk goes on from this addr
+    Continue(u32),
+    /// the region is done, its caller takes the halt
+    Halt(Halt),
+}
+
+/// the translation of a program's flow into structured GLSL: real ifs, loops and
+/// calls instead of the interpreter's switch over addresses, which a slow driver
+/// compiles times over slower than straight code. The walk follows execution the
+/// way the interpreter does, an addr at a time w/ the blocks open there, and any
+/// program whose flow does not fit a tree — a jump into the middle of a loop or
+/// an if, a jump back, a subroutine that calls itself, an end inside a call, a
+/// stack the interpreter would drop blocks off — is refused, leaving that program
+/// to the machine. Where it does fit, the code runs exactly like the interpreter:
+/// the calls return where the interpreter's blocks return, the loops round and
+/// step the addr register like its loop blocks do, a break leaves the innermost
+/// loop, and the budget is counted per run like the machine counts it
+struct Structured<'a> {
+    translator: &'a Translator<'a>,
+    /// the subroutine bodies emitted, by the range their calls name
+    functions: Vec<((u32, u32), String)>,
+    /// the subroutines whose runs can cross the budget, whose call sites check done
+    guards: HashSet<(u32, u32)>,
+    /// the subroutine being emitted, whose runs the budget guards belong to
+    current: Option<(u32, u32)>,
+    /// the subroutines being emitted, a call into one of these is recursion
+    active: HashSet<(u32, u32)>,
+    /// the addrs already in the code, a second visit means the flow does not fit a tree
+    emitted: HashSet<u32>,
+}
+
+impl<'a> Structured<'a> {
+    fn new(translator: &'a Translator<'a>) -> Self {
+        Structured {
+            translator,
+            functions: Vec::new(),
+            guards: HashSet::new(),
+            current: None,
+            active: HashSet::new(),
+            emitted: HashSet::new(),
+        }
+    }
+
+    /// the subroutine bodies and run()'s body, or why the program stays on the machine
+    fn emit(mut self) -> Result<(String, String, bool), String> {
+        let mut body = String::new();
+        // the blocks start empty like shade.vert's do, the walk from the entry
+        self.region(
+            self.translator.entry,
+            PROGRAM_SIZE as u32,
+            &mut Vec::new(),
+            0,
+            false,
+            &mut body,
+        )?;
+        let mut functions = String::new();
+        for ((destination, count), _) in &self.functions {
+            let _ = writeln!(functions, "void fn_{destination}_{count}();");
+        }
+        if !self.functions.is_empty() {
+            functions.push('\n');
+        }
+        for ((destination, count), code) in &self.functions {
+            let _ = writeln!(functions, "void fn_{destination}_{count}() {{");
+            functions.push_str(code);
+            let _ = writeln!(functions, "}}\n");
+        }
+        Ok((functions, body, !self.guards.is_empty()))
+    }
+
+    /// a subroutine's body, emitted once per range its calls name
+    fn subroutine(
+        &mut self,
+        (destination, count): (u32, u32),
+        base_depth: usize,
+    ) -> Result<(), String> {
+        self.active.insert((destination, count));
+        let mut code = String::new();
+        let mut open = vec![OpenBlock {
+            kind: BlockKind::Call,
+        }];
+        let previous = self.current.replace((destination, count));
+        let halt = self.region(
+            destination,
+            destination + count,
+            &mut open,
+            base_depth,
+            true,
+            &mut code,
+        );
+        self.current = previous;
+        self.active.remove(&(destination, count));
+        let halt = halt?;
+        if halt != Halt::Boundary {
+            // an end stops the whole program and a break out of a loop the call's
+            // caller holds is control a call cannot carry, the machine runs those
+            return Err("a subroutine the program stops inside or breaks out of".to_owned());
+        }
+        self.functions.push(((destination, count), code));
+        Ok(())
+    }
+
+    /// the code from `at` while execution stays in the region, which ends at `boundary`:
+    /// falling there hands the walk back to whoever emitted the region, the if's join,
+    /// the loop's round, the call's return, like the interpreter's block ending there.
+    /// `open` holds the kinds of the blocks open and `depth` how many, as shade.vert
+    /// counts them — a subroutine's own stack starts at one, on top of the caller's depth
+    fn region(
+        &mut self,
+        at: u32,
+        boundary: u32,
+        open: &mut Vec<OpenBlock>,
+        depth: usize,
+        in_function: bool,
+        out: &mut String,
+    ) -> Result<Halt, String> {
+        let mut at = at;
+        loop {
+            if at >= boundary {
+                return Ok(Halt::Boundary);
+            }
+            if !self.emitted.insert(at) {
+                return Err(format!(
+                    "the flow reaches {at} twice, which no tree carries"
+                ));
+            }
+            let run = self
+                .translator
+                .runs
+                .get(&at)
+                .ok_or_else(|| format!("the run at {at} never comes reachable"))?;
+            let (length, body, exit) = (run.length(), run.body.clone(), run.exit);
+            // the budget like the machine counts it, the calls' runs inside their functions too
+            let _ = writeln!(out, "    budget += {length}u;");
+            for (i, address) in (0u32..).zip(body.iter().copied()) {
+                let op = &self.translator.ops[address as usize];
+                if i > 0 && op.opcode.writes() && op.destination < 0x10 {
+                    let stop = if in_function {
+                        "done = true; return;"
+                    } else {
+                        "return;"
+                    };
+                    if in_function {
+                        if let Some(key) = self.current {
+                            self.guards.insert(key);
+                        }
+                    }
+                    let _ = writeln!(
+                        out,
+                        "    if (budget >= {}u) {{ {stop} }}",
+                        BUDGET + length - i
+                    );
+                }
+                self.translator.instruction(out, address, "    ");
+            }
+            match exit {
+                Exit::Fall(next) => at = next,
+                Exit::End => {
+                    if in_function {
+                        return Err("an end inside a subroutine stops the whole program".to_owned());
+                    }
+                    let _ = writeln!(out, "    return;");
+                    return Ok(Halt::Finished);
+                }
+                Exit::Flow(flow_at) => {
+                    match self.flow(flow_at, boundary, open, depth, in_function, out)? {
+                        FlowHalt::Continue(next) => at = next,
+                        FlowHalt::Halt(halt) => return Ok(halt),
+                    }
+                }
+            }
+        }
+    }
+
+    /// a flow instruction inside the region, what it puts in the code and where the walk goes on
+    fn flow(
+        &mut self,
+        at: u32,
+        boundary: u32,
+        open: &mut Vec<OpenBlock>,
+        depth: usize,
+        in_function: bool,
+        out: &mut String,
+    ) -> Result<FlowHalt, String> {
+        use OpCode::*;
+        let op = &self.translator.ops[at as usize];
+        let (destination, count) = op.instruction.flow_target();
+        let next = at + 1;
+        match op.opcode {
+            Call | CallC | CallU => {
+                if count == 0 {
+                    // the block ends where it starts, the interpreter pops it at once and both ways go on
+                    return Ok(FlowHalt::Continue(next));
+                }
+                if depth >= BLOCK_LIMIT {
+                    return Err(
+                        "a call where the interpreter's stack is full and drops it".to_owned()
+                    );
+                }
+                let key = (destination, count);
+                if self.active.contains(&key) {
+                    return Err("a subroutine that calls itself".to_owned());
+                }
+                if self.functions.iter().all(|(known, _)| *known != key) {
+                    self.subroutine(key, depth + 1)?;
+                }
+                let guarded = self.guards.contains(&key);
+                let taken_ = taken(op);
+                match op.opcode {
+                    Call => {
+                        let _ = writeln!(out, "    fn_{destination}_{count}();");
+                        if guarded {
+                            let _ = writeln!(out, "    if (done) {{ return; }}");
+                        }
+                    }
+                    _ => {
+                        let _ = writeln!(out, "    if ({taken_}) {{");
+                        let _ = writeln!(out, "        fn_{destination}_{count}();");
+                        if guarded {
+                            let _ = writeln!(out, "        if (done) {{ return; }}");
+                        }
+                        let _ = writeln!(out, "    }}");
+                    }
+                }
+                Ok(FlowHalt::Continue(next))
+            }
+            IfU | IfC => {
+                if destination < next {
+                    return Err("an if whose body ends b4 it starts".to_owned());
+                }
+                if depth >= BLOCK_LIMIT {
+                    return Err(
+                        "an if where the interpreter's stack is full and drops it".to_owned()
+                    );
+                }
+                let after = destination + count;
+                let taken_ = taken(op);
+                let _ = writeln!(out, "    if ({taken_}) {{");
+                let mut then_open = open.clone();
+                then_open.push(OpenBlock {
+                    kind: BlockKind::If,
+                });
+                let then = self.region(
+                    next,
+                    destination,
+                    &mut then_open,
+                    depth + 1,
+                    in_function,
+                    out,
+                )?;
+                let _ = writeln!(out, "    }}");
+                let otherwise = if count > 0 {
+                    let _ = writeln!(out, "    else {{");
+                    let mut else_open = open.clone();
+                    else_open.push(OpenBlock {
+                        kind: BlockKind::If,
+                    });
+                    let halt = self.region(
+                        destination,
+                        after,
+                        &mut else_open,
+                        depth + 1,
+                        in_function,
+                        out,
+                    )?;
+                    let _ = writeln!(out, "    }}");
+                    halt
+                } else {
+                    // no else of its own, the interpreter walks the body's end to the join
+                    Halt::Boundary
+                };
+                Ok(match (then, otherwise) {
+                    (Halt::Finished, Halt::Finished) => FlowHalt::Halt(Halt::Finished),
+                    _ => FlowHalt::Continue(after),
+                })
+            }
+            JmpC | JmpU => {
+                if destination == next {
+                    return Ok(FlowHalt::Continue(next));
+                }
+                if destination >= PROGRAM_SIZE as u32 {
+                    // past the program the interpreter gives up, and so does everything
+                    if in_function {
+                        return Err("a jump from a subroutine past the program".to_owned());
+                    }
+                    let taken_ = taken(op);
+                    return Ok(match op.opcode {
+                        JmpU => {
+                            let _ = writeln!(out, "    return;");
+                            FlowHalt::Halt(Halt::Finished)
+                        }
+                        _ => {
+                            let _ = writeln!(out, "    if ({taken_}) {{ return; }}");
+                            FlowHalt::Continue(next)
+                        }
+                    });
+                }
+                if destination <= at {
+                    return Err(format!(
+                        "a jump back to {destination}, which only the machine carries"
+                    ));
+                }
+                if destination > boundary {
+                    return Err(format!(
+                        "a jump to {destination}, past this region's end at {boundary}"
+                    ));
+                }
+                // the run between here and where it jumps is this jump's alone, walled
+                // off, the code it skips only its other way reaches
+                let taken_ = taken(op);
+                // an inverted bool jump's condition is already a negation, one is enough
+                let skipped = match op.opcode {
+                    JmpU if taken_.starts_with('!') => taken_[1..].to_owned(),
+                    _ => format!("!{taken_}"),
+                };
+                let _ = writeln!(out, "    if ({skipped}) {{");
+                self.region(next, destination, open, depth, in_function, out)?;
+                let _ = writeln!(out, "    }}");
+                // a break inside left the loop around this region, the jump's own way goes on
+                Ok(FlowHalt::Continue(destination))
+            }
+            Loop => {
+                if depth >= BLOCK_LIMIT {
+                    return Err(
+                        "a loop where the interpreter's stack is full and drops it".to_owned()
+                    );
+                }
+                let integer = op.instruction.integer_index();
+                let end = destination + 1;
+                let _ = writeln!(out, "    {{");
+                let _ = writeln!(out, "        ivec4 integer = integers[{integer}];");
+                let _ = writeln!(out, "        address.z = integer.y;");
+                let _ = writeln!(
+                    out,
+                    "        for (uint it = 0u; it <= uint(integer.x); it++) {{"
+                );
+                open.push(OpenBlock {
+                    kind: BlockKind::Loop,
+                });
+                let halt = self.region(next, end, open, depth + 1, in_function, out);
+                open.pop();
+                let halt = halt?;
+                // the interpreter adds to the loop's addr register when the run reaches
+                // the loop's end, every round and the last one, and a break skips it
+                let _ = writeln!(out, "            address.z += integer.z;");
+                let _ = writeln!(out, "        }}");
+                let _ = writeln!(out, "    }}");
+                Ok(match halt {
+                    Halt::Finished => FlowHalt::Halt(Halt::Finished),
+                    _ => FlowHalt::Continue(end),
+                })
+            }
+            Break | BreakC => {
+                // a break ends the innermost loop the region itself sits in, the
+                // interpreter popping everything up to it; one past a subroutine's
+                // own blocks is control a call cannot carry
+                let own = open.split_at(if in_function { 1 } else { 0 }).1;
+                match own.iter().rposition(|block| block.kind == BlockKind::Loop) {
+                    None if in_function => {
+                        Err("a break out of a loop the subroutine is not in".to_owned())
+                    }
+                    None => Ok(FlowHalt::Continue(next)),
+                    Some(_) => Ok(match op.opcode {
+                        Break => {
+                            let _ = writeln!(out, "    break;");
+                            FlowHalt::Halt(Halt::Broke)
+                        }
+                        _ => {
+                            let _ = writeln!(out, "    if ({}) {{ break; }}", taken(op));
+                            FlowHalt::Continue(next)
+                        }
+                    }),
+                }
+            }
+            _ => unreachable!("only flow instructions end a run with flow"),
         }
     }
 }
@@ -829,10 +1462,8 @@ const INPUT_WORD_GL: &str = r#"uint input_word(uint index) {
 "#;
 
 /// the interpreter state and the helpers its math uses, the same layouts so the
-/// shading stage fills them the same way; the vertex index is Vulkan's
-/// gl_VertexIndex or GL's gl_VertexID, and a word of the input registers comes
-/// from input_word, which each flavor provides
-const HELPERS: &str = r#"vec4 temps[16];
+/// shading stage fills them the same way
+const HELPERS_STATE: &str = r#"vec4 temps[16];
 vec4 outputs[16];
 ivec3 address;
 bvec2 condition;
@@ -858,11 +1489,20 @@ float dot4(vec4 a, vec4 b) {
     return dot3(a, b) + multiply(a.w, b.w);
 }
 
-vec4 uniform_at(int index) {
+"#;
+
+/// a uniform read thru an addr register, kept in bounds like shade.vert reads it,
+/// only in the shaders whose program reads one that way
+const UNIFORM_AT: &str = r#"vec4 uniform_at(int index) {
     return index >= 0 && index < 96 ? floats[index] : vec4(0.0);
 }
 
-uint byte_at(uint at) {
+"#;
+
+/// the input registers' bytes coming out as values, only in the shaders whose
+/// program reads them; the vertex index is Vulkan's gl_VertexIndex or GL's
+/// gl_VertexID, and a word of the bytes comes from input_word, which each flavor provides
+const HELPERS_INPUT: &str = r#"uint byte_at(uint at) {
     return (input_word(at >> 2u) >> ((at & 3u) * 8u)) & 0xFFu;
 }
 
@@ -915,29 +1555,53 @@ vec4 input_register(uint r) {
 
 "#;
 
-/// shade.vert's interface and the helpers its math uses
+/// the state main() starts the structured run() from, the budget with it
+fn structured_state(done_used: bool) -> String {
+    let mut out = String::new();
+    out.push_str("    address = ivec3(0);\n");
+    out.push_str("    condition = bvec2(false);\n");
+    out.push_str("    budget = 0u;\n");
+    if done_used {
+        out.push_str("    done = false;\n");
+    }
+    out.push_str("    run();\n");
+    out
+}
+
+/// shade.vert's interface and the helpers its math uses, the input decoders and
+/// the bounds-checked uniform read only when the program's own reads call for them
 #[cfg(feature = "vulkan")]
-fn header() -> String {
-    format!(
-        "#version 450\n\n{}{}{}{}",
-        OUT,
-        SHADING_BLOCK.replace("{SET}", "set = 0, "),
-        INPUT_WORD_VULKAN,
-        HELPERS.replace("{VERTEX_INDEX}", "gl_VertexIndex"),
-    )
+fn header(needs_inputs: bool, needs_uniform_at: bool) -> String {
+    let mut out = format!("#version 450\n\n{OUT}\n");
+    out.push_str(&SHADING_BLOCK.replace("{SET}", "set = 0, "));
+    if needs_uniform_at {
+        out.push_str(UNIFORM_AT);
+    }
+    if needs_inputs {
+        out.push_str(INPUT_WORD_VULKAN);
+        out.push_str(&HELPERS_INPUT.replace("{VERTEX_INDEX}", "gl_VertexIndex"));
+    }
+    out.push_str(HELPERS_STATE);
+    out
 }
 
 /// the OpenGL rasterizer's interface and the helpers its math uses, plus the
 /// uniforms that say where the PICA's viewport sits on the target and whether
-/// its rows run from the top
-fn header_gl() -> String {
-    format!(
-        "#version 430 core\n\n{}\nuniform vec2 buffer_size;\nuniform int flip;\n\n{}{}{}",
-        OUT_GL,
-        SHADING_UNIFORMS_GL,
-        INPUT_WORD_GL,
-        HELPERS.replace("{VERTEX_INDEX}", "gl_VertexID"),
-    )
+/// its rows run from the top, the input decoders and the bounds-checked uniform
+/// read only when the program's own reads call for them
+fn header_gl(needs_inputs: bool, needs_uniform_at: bool) -> String {
+    let mut out = format!(
+        "#version 430 core\n\n{OUT_GL}\nuniform vec2 buffer_size;\nuniform int flip;\n\n{SHADING_UNIFORMS_GL}"
+    );
+    if needs_uniform_at {
+        out.push_str(UNIFORM_AT);
+    }
+    if needs_inputs {
+        out.push_str(INPUT_WORD_GL);
+        out.push_str(&HELPERS_INPUT.replace("{VERTEX_INDEX}", "gl_VertexID"));
+    }
+    out.push_str(HELPERS_STATE);
+    out
 }
 
 /// shade.vert's block stack and enter, for programs w/ flow
@@ -1221,6 +1885,81 @@ mod tests {
         }
         let unit = unit(&program, 0, &mut random);
         let glsl = compiles(&unit, &semantics(&mut random));
-        assert!(glsl.contains("pc = 4096u;"), "{glsl}");
+        // the call is a function of its own, its end the return the interpreter's block makes
+        assert!(glsl.contains("void fn_4090_6()"), "{glsl}");
     }
-}
+
+    /// a program w/ a call, an if w/ an else, a loop, a break and a jump over one
+    /// instruction comes out structured: real control flow, no machine anywhere in it
+    #[test]
+    fn structured_flow_comes_out_structured() {
+        let mut random = Random(15);
+        let mut program = vec![0u32; PROGRAM_SIZE];
+        // a call over 4 instructions
+        program[0] = (0x24 << 26) | (30 << 10) | 4;
+        // an if over the next 3 w/ 2 of else
+        program[1] = (0x27 << 26) | (1 << 22) | (5 << 10) | 2;
+        // a loop whose body runs 8..16
+        program[7] = (0x29 << 26) | (15 << 10);
+        // a conditional break inside it
+        program[9] = (0x23 << 26) | (1 << 22);
+        // a jump over the one instruction past it
+        program[11] = (0x2C << 26) | (13 << 10);
+        program[17] = 0x22 << 26;
+        for at in [2, 3, 4, 5, 6, 8, 10, 12, 13, 14, 15, 16] {
+            program[at] = arithmetic(&mut random);
+        }
+        for word in &mut program[30..34] {
+            *word = arithmetic(&mut random) & !(0x3F << 26) | (0x13 << 26);
+        }
+        let glsl = compiles(&unit(&program, 0, &mut random), &semantics(&mut random));
+        assert!(!glsl.contains("switch"), "{glsl}");
+        assert!(!glsl.contains("block_end"), "{glsl}");
+        assert!(glsl.contains("void fn_30_4()"), "{glsl}");
+        assert!(glsl.contains("for (uint"), "{glsl}");
+        assert!(glsl.contains("break;"), "{glsl}");
+        assert!(glsl.contains("if (!"), "{glsl}");
+    }
+
+    /// what the structured translation makes of a game-shaped program — a
+    /// subroutine the main calls from several sites, ifs, a jump over one —
+    /// against what the machine makes of the same program, printed for the record
+    #[test]
+    fn a_game_shaped_program_shrinks() {
+        let mut random = Random(21);
+        let mut program = vec![0u32; PROGRAM_SIZE];
+        // a subroutine of 24 moves at 200, the calls share it
+        for at in 200..224 {
+            program[at] = arithmetic(&mut random) & !(0x3F << 26) | (0x13 << 26);
+        }
+        // a main of 48 instructions: every 12th a call, then a loop over five
+        // instructions, the rest arithmetic
+        for at in 0..48u32 {
+            program[at as usize] = match at % 12 {
+                0 => (0x24 << 26) | (200 << 10) | 24,
+                3 => (0x29 << 26) | ((at + 5) << 10),
+                _ => arithmetic(&mut random),
+            };
+        }
+        program[48] = 0x22 << 26;
+        let unit = unit(&program, 0, &mut random);
+        let semantics = semantics(&mut random);
+        let glsl = compiles(&unit, &semantics);
+        let machine = Translator::new(&unit.prepared().expect("prepared"), 0)
+            .expect("the program split")
+            .machine_gl(&semantics);
+        println!(
+            "the structured program is {} lines, {} bytes; the machine's is {} lines, {} bytes",
+            glsl.lines().count(),
+            glsl.len(),
+            machine.lines().count(),
+            machine.len()
+        );
+        assert!(!glsl.contains("switch"), "{glsl}");
+        assert!(!glsl.contains("block_end"), "{glsl}");
+        assert!(glsl.contains("for (uint"), "{glsl}");
+        assert!(
+            glsl.len() < machine.len(),
+            "the structured program did not shrink"
+        );
+    }}

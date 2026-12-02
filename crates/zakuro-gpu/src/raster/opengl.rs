@@ -2177,8 +2177,10 @@ impl OpenGlRasterizer {
             .translate_gl(&semantics)
             .map_err(|error| format!("the vertex shader would not translate, {error}"))?;
         log::info!(
-            "the vertex program translated in {:?}, linking it on its own",
-            started.elapsed()
+            "the vertex program translated in {:?}, {} lines, {} bytes, linking it on its own",
+            started.elapsed(),
+            glsl.lines().count(),
+            glsl.len()
         );
         let gl = &self.gl;
         // the stage's own source and this driver name its binary, so a second

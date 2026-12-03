@@ -2,12 +2,18 @@
 //! so the GPU runs the title's instructions instead of an interpreter
 //! everything the program fixes gets worked out here (the instructions, their swizzles and masks,
 //! where each input sits and where each output goes),
-//! only what changes from draw to draw (the uniforms and the viewport) gets read as it runs
+//! only what changes from draw to draw (the float uniforms and the viewport) gets read as it runs
 //!
 //! a program w/o flow instructions becomes straight code
 //! one w/ them becomes runs of instructions between the addrs execution can come in at,
 //! w/ shade.vert's block stack between them, so calls, ifs, loops, jumps and breaks act exactly like interpreted,
 //! weird ones too
+//!
+//! what the draw fixes too gets folded in: the bool registers the bool flow
+//! instructions read and the integer registers the loops read, the values
+//! baked into the branches and the loop bounds, a shader per value of what it
+//! folds, the draw's key carrying the folded values. Every register the code
+//! touches is a scalar of its own, not a slot in an array nothing can tell apart
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write;
@@ -54,10 +60,12 @@ impl ShaderUnit {
     }
 
     /// the program translated for the OpenGL rasterizer's vertex stage, its
-    /// varyings named like the uber fragment shader reads them
+    /// varyings named like the uber fragment shader reads them, the draw's own
+    /// bool and integer uniforms folded in, which the folded branches and loops
+    /// bake into the code
     pub(crate) fn translate_gl(&self, semantics: &[u32; SEMANTICS]) -> Result<String, String> {
         let program = self.prepared().ok_or("the program was not prepared")?;
-        translate_gl(&program, self.entry_point, semantics)
+        translate_gl(&program, self.entry_point, semantics, Some(Specialization::of(self)))
     }
 
     /// the program as prepare decoded it, to translate it elsewhere
@@ -71,7 +79,7 @@ impl ShaderUnit {
 /// or MISSING or ZERO like hardware.rs has them
 #[cfg(feature = "vulkan")]
 pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; SEMANTICS]) -> Result<String, String> {
-    let translator = Translator::new(program, entry_point)?;
+    let translator = Translator::new(program, entry_point, None)?;
     let length: usize = translator.runs.values().map(|run| run.length() as usize).sum();
     if length > LONGEST {
         return Err(format!("{length} reachable instructions, more than {LONGEST}"));
@@ -83,8 +91,13 @@ pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; S
 /// under run(), reading its inputs out of the same storage block layout, with
 /// the outputs named like the uber fragment shader reads them and the position
 /// placed like the software rasterizer's to_screen places it
-pub(crate) fn translate_gl(program: &Program, entry_point: u32, semantics: &[u32; SEMANTICS]) -> Result<String, String> {
-    let translator = Translator::new(program, entry_point)?;
+pub(crate) fn translate_gl(
+    program: &Program,
+    entry_point: u32,
+    semantics: &[u32; SEMANTICS],
+    spec: Option<Specialization>,
+) -> Result<String, String> {
+    let translator = Translator::new(program, entry_point, spec)?;
     let length: usize = translator.runs.values().map(|run| run.length() as usize).sum();
     if length > LONGEST {
         return Err(format!("{length} reachable instructions, more than {LONGEST}"));
@@ -121,6 +134,31 @@ pub(crate) fn compile(source: &str) -> Result<Vec<u32>, String> {
     std::panic::catch_unwind(run).unwrap_or_else(|_| Err("naga panicked".to_owned()))
 }
 
+/// the values a translation folds in: the bool registers' bits, which the program's bool flow
+/// instructions read, and the integer registers' loop parameters, which its loops read. The
+/// folded branches come out as straight code and the folded loops out w/ their own bounds,
+/// so a shader is made per value of what it folds, and the draw's key carries the folded
+/// values, a changed uniform making a different shader instead of a wrong one
+#[derive(Clone, Copy)]
+pub(crate) struct Specialization {
+    bools: u16,
+    /// each integer register's rounds past the first, its start and its step
+    integers: [[u8; 3]; 4],
+}
+
+impl Specialization {
+    /// the draw's own values, off the unit the command list filled in
+    fn of(unit: &ShaderUnit) -> Specialization {
+        Specialization {
+            bools: unit.bool_uniforms,
+            integers: std::array::from_fn(|register| {
+                let values = unit.int_uniforms[register];
+                [values[0], values[1], values[2]]
+            }),
+        }
+    }
+}
+
 /// instructions from one addr up to the next place execution can come in at or go elsewhere
 struct Run {
     /// the arithmetic instructions, by addr
@@ -155,16 +193,23 @@ struct Translator<'a> {
     read: u16,
     /// whether any uniform read goes thru an addr register, which alone needs the bounds-checked read
     indexed_uniforms: bool,
+    /// the uniform values folded in, none when the flow conditions stay runtime reads
+    spec: Option<Specialization>,
+    /// the temporary registers the reachable code reads or writes, one bit each,
+    /// the scalars the code keeps its values in instead of an array
+    temps_used: u16,
+    /// the output registers the reachable code writes, one bit each
+    outputs_written: u16,
 }
 
 impl<'a> Translator<'a> {
-    fn new(program: &'a Program, entry: u32) -> Result<Translator<'a>, String> {
+    fn new(program: &'a Program, entry: u32, spec: Option<Specialization>) -> Result<Translator<'a>, String> {
         let ops = &program.ops[..];
         // split where any word could send execution, find what's reachable,
         // then split again only where the reachable flow sends it,
         // words of earlier programs left in memory don't cut it up anymore
         let everywhere = starts(ops, entry, 0..ops.len() as u32);
-        let first = reachable(ops, &everywhere, entry)?;
+        let first = reachable(ops, &everywhere, entry, spec)?;
         let flows: Vec<u32> = first
             .values()
             .filter_map(|run| match run.exit {
@@ -172,12 +217,15 @@ impl<'a> Translator<'a> {
                 _ => None,
             })
             .collect();
-        let runs = reachable(ops, &starts(ops, entry, flows), entry)?;
+        let runs = reachable(ops, &starts(ops, entry, flows), entry, spec)?;
         // what the reachable code reads, worked out once, the same instructions
-        // the emissions would touch: the packed input registers, and whether any
-        // uniform read goes thru an addr register
+        // the emissions would touch: the packed input registers, whether any
+        // uniform read goes thru an addr register, and which temporary and
+        // output registers the scalars stand in for
         let mut read = 0u16;
         let mut indexed_uniforms = false;
+        let mut temps_used = 0u16;
+        let mut outputs_written = 0u16;
         for run in runs.values() {
             for address in &run.body {
                 let op = &ops[*address as usize];
@@ -221,7 +269,18 @@ impl<'a> Translator<'a> {
                     if source.register < 0x10 && program.inputs & (1 << source.register) != 0 {
                         read |= 1 << source.register;
                     }
+                    if (0x10..0x20).contains(&source.register) {
+                        temps_used |= 1 << (source.register - 0x10);
+                    }
                     indexed_uniforms |= source.register >= 0x20 && source.index != 0;
+                }
+                // the registers a write lands in, the address and condition the only writes past them
+                if !matches!(op.opcode, OpCode::Mova | OpCode::Cmp) && op.opcode.writes() && !mask.is_empty() {
+                    if op.destination < 0x10 {
+                        outputs_written |= 1 << op.destination;
+                    } else {
+                        temps_used |= 1 << (op.destination - 0x10);
+                    }
                 }
             }
         }
@@ -232,6 +291,9 @@ impl<'a> Translator<'a> {
             runs,
             read,
             indexed_uniforms,
+            spec,
+            temps_used,
+            outputs_written,
         })
     }
 
@@ -267,16 +329,15 @@ impl<'a> Translator<'a> {
     /// the shade.vert flavor: its outputs and its depth mapped by the depth map
     #[cfg(feature = "vulkan")]
     fn shader(mut self, semantics: &[u32; SEMANTICS]) -> String {
+        let outputs = self.outputs_written | semantic_registers(semantics);
         match Structured::new(&self).emit() {
             Ok((functions, body, done_used)) => {
                 let mut out = String::with_capacity(body.len() + functions.len() + 8192);
                 out.push_str(&header(self.read != 0, self.indexed_uniforms));
+                out.push_str(&scalar_registers(self.temps_used, outputs));
                 out.push_str(&self.structured_run(&functions, &body, done_used));
                 out.push_str("void main() {\n");
-                out.push_str("    for (int i = 0; i < 16; i++) {\n");
-                out.push_str("        temps[i] = vec4(0.0, 0.0, 0.0, 1.0);\n");
-                out.push_str("        outputs[i] = vec4(0.0);\n");
-                out.push_str("    }\n");
+                out.push_str(&scalar_inits(self.temps_used, outputs));
                 out.push_str(&structured_state(done_used));
                 let component = |which: usize, missing: &str| semantic(semantics[which], missing);
                 let vector = |range: std::ops::Range<usize>, missing: &str| {
@@ -307,16 +368,15 @@ impl<'a> Translator<'a> {
     /// rows flipped here, z kept in the PICA's -w..0, which GL's own clip and
     /// the fragment's near-side discard cut to the volume the PICA draws
     fn shader_gl(mut self, semantics: &[u32; SEMANTICS]) -> String {
+        let outputs = self.outputs_written | semantic_registers(semantics);
         match Structured::new(&self).emit() {
             Ok((functions, body, done_used)) => {
                 let mut out = String::with_capacity(body.len() + functions.len() + 8192);
                 out.push_str(&header_gl(self.read != 0, self.indexed_uniforms));
+                out.push_str(&scalar_registers(self.temps_used, outputs));
                 out.push_str(&self.structured_run(&functions, &body, done_used));
                 out.push_str("void main() {\n");
-                out.push_str("    for (int i = 0; i < 16; i++) {\n");
-                out.push_str("        temps[i] = vec4(0.0, 0.0, 0.0, 1.0);\n");
-                out.push_str("        outputs[i] = vec4(0.0);\n");
-                out.push_str("    }\n");
+                out.push_str(&scalar_inits(self.temps_used, outputs));
                 out.push_str(&structured_state(done_used));
                 let component = |which: usize, missing: &str| semantic(semantics[which], missing);
                 let vector = |range: std::ops::Range<usize>, missing: &str| {
@@ -387,16 +447,16 @@ impl<'a> Translator<'a> {
     /// the machine the structured translation falls back on, shade.vert's own shape
     #[cfg(feature = "vulkan")]
     fn machine(mut self, semantics: &[u32; SEMANTICS]) -> String {
+        let outputs = self.outputs_written | semantic_registers(semantics);
+        let temps = self.temps_used;
         let (needs_inputs, needs_uniform_at) = (self.read != 0, self.indexed_uniforms);
         let (run, flows) = self.run();
         let mut out = String::with_capacity(run.len() + 8192);
         out.push_str(&header(needs_inputs, needs_uniform_at));
+        out.push_str(&scalar_registers(temps, outputs));
         out.push_str(&run);
         out.push_str("void main() {\n");
-        out.push_str("    for (int i = 0; i < 16; i++) {\n");
-        out.push_str("        temps[i] = vec4(0.0, 0.0, 0.0, 1.0);\n");
-        out.push_str("        outputs[i] = vec4(0.0);\n");
-        out.push_str("    }\n");
+        out.push_str(&scalar_inits(temps, outputs));
         out.push_str("    address = ivec3(0);\n");
         out.push_str("    condition = bvec2(false);\n");
         if flows {
@@ -430,16 +490,16 @@ impl<'a> Translator<'a> {
     /// the machine the structured translation falls back on, the interpreter's
     /// own shape, the run picked by addr and the block stack between the runs
     fn machine_gl(mut self, semantics: &[u32; SEMANTICS]) -> String {
+        let outputs = self.outputs_written | semantic_registers(semantics);
+        let temps = self.temps_used;
         let (needs_inputs, needs_uniform_at) = (self.read != 0, self.indexed_uniforms);
         let (run, flows) = self.run();
         let mut out = String::with_capacity(run.len() + 8192);
         out.push_str(&header_gl(needs_inputs, needs_uniform_at));
+        out.push_str(&scalar_registers(temps, outputs));
         out.push_str(&run);
         out.push_str("void main() {\n");
-        out.push_str("    for (int i = 0; i < 16; i++) {\n");
-        out.push_str("        temps[i] = vec4(0.0, 0.0, 0.0, 1.0);\n");
-        out.push_str("        outputs[i] = vec4(0.0);\n");
-        out.push_str("    }\n");
+        out.push_str(&scalar_inits(temps, outputs));
         out.push_str("    address = ivec3(0);\n");
         out.push_str("    condition = bvec2(false);\n");
         if flows {
@@ -543,12 +603,13 @@ impl<'a> Translator<'a> {
         out.push_str("    }\n");
     }
 
-    /// a flow instruction, like shade.vert's run does it
+    /// a flow instruction, like shade.vert's run does it, the bool conditions
+    /// folded where the translation got the bools to fold them w/
     fn flow(&self, out: &mut String, at: u32) {
         let op = &self.ops[at as usize];
         let (destination, count) = op.instruction.flow_target();
         let next = at + 1;
-        let taken = taken(op);
+        let taken = self.taken(op);
         let indent = "            ";
         match op.opcode {
             OpCode::Call | OpCode::CallC | OpCode::CallU => {
@@ -575,17 +636,34 @@ impl<'a> Translator<'a> {
                 let integer = op.instruction.integer_index();
                 let end = destination + 1;
                 let _ = writeln!(out, "{indent}{{");
-                let _ = writeln!(out, "{indent}    ivec4 integer = integers[{integer}];");
-                let _ = writeln!(out, "{indent}    address.z = integer.y;");
-                let _ = writeln!(out, "{indent}    if (blocks < 16) {{");
-                let _ = writeln!(out, "{indent}        block_end[blocks] = {end}u;");
-                let _ = writeln!(out, "{indent}        block_return[blocks] = {end}u;");
-                let _ = writeln!(out, "{indent}        block_repeat[blocks] = uint(integer.x);");
-                let _ = writeln!(out, "{indent}        block_increment[blocks] = integer.z;");
-                let _ = writeln!(out, "{indent}        block_start[blocks] = {next}u;");
-                let _ = writeln!(out, "{indent}        block_loop[blocks] = true;");
-                let _ = writeln!(out, "{indent}        blocks++;");
-                let _ = writeln!(out, "{indent}    }}");
+                match self.spec.map(|spec| spec.integers[integer as usize]) {
+                    Some([count, start, step]) => {
+                        // the loop's own rounds, start and step folded in, no integer register read
+                        let _ = writeln!(out, "{indent}    address.z = {};", start as i32);
+                        let _ = writeln!(out, "{indent}    if (blocks < 16) {{");
+                        let _ = writeln!(out, "{indent}        block_end[blocks] = {end}u;");
+                        let _ = writeln!(out, "{indent}        block_return[blocks] = {end}u;");
+                        let _ = writeln!(out, "{indent}        block_repeat[blocks] = {count}u;");
+                        let _ = writeln!(out, "{indent}        block_increment[blocks] = {};", step as i8 as i32);
+                        let _ = writeln!(out, "{indent}        block_start[blocks] = {next}u;");
+                        let _ = writeln!(out, "{indent}        block_loop[blocks] = true;");
+                        let _ = writeln!(out, "{indent}        blocks++;");
+                        let _ = writeln!(out, "{indent}    }}");
+                    }
+                    _ => {
+                        let _ = writeln!(out, "{indent}    ivec4 integer = integers[{integer}];");
+                        let _ = writeln!(out, "{indent}    address.z = integer.y;");
+                        let _ = writeln!(out, "{indent}    if (blocks < 16) {{");
+                        let _ = writeln!(out, "{indent}        block_end[blocks] = {end}u;");
+                        let _ = writeln!(out, "{indent}        block_return[blocks] = {end}u;");
+                        let _ = writeln!(out, "{indent}        block_repeat[blocks] = uint(integer.x);");
+                        let _ = writeln!(out, "{indent}        block_increment[blocks] = integer.z;");
+                        let _ = writeln!(out, "{indent}        block_start[blocks] = {next}u;");
+                        let _ = writeln!(out, "{indent}        block_loop[blocks] = true;");
+                        let _ = writeln!(out, "{indent}        blocks++;");
+                        let _ = writeln!(out, "{indent}    }}");
+                    }
+                }
                 let _ = writeln!(out, "{indent}    pc = {next}u;");
                 let _ = writeln!(out, "{indent}}}");
             }
@@ -707,6 +785,41 @@ impl<'a> Translator<'a> {
         let _ = writeln!(out, "{indent}}}");
     }
 
+    /// a bool flow instruction's condition worked out from the folded bools, none
+    /// when the conditions stay runtime reads of the bools uniform
+    fn folded(&self, op: &Op) -> Option<bool> {
+        folded(op, self.spec)
+    }
+
+    /// is a flow instruction taken, like shade.vert's flow_condition works it out,
+    /// its fields folded in, a bool instruction's condition a constant when the
+    /// translation got the bools to fold it w/
+    fn taken(&self, op: &Op) -> String {
+        if let Some(taken) = self.folded(op) {
+            return taken.to_string();
+        }
+        let instruction = op.instruction;
+        let set = format!("((bools & {}u) != 0u)", 1u32 << instruction.bool_index());
+        match op.opcode {
+            OpCode::Call | OpCode::Break => "true".to_owned(),
+            OpCode::CallU | OpCode::IfU => set,
+            // the low bit of its count flips it
+            OpCode::JmpU if instruction.0 & 1 == 0 => set,
+            OpCode::JmpU => format!("!{set}"),
+            _ => {
+                let [x, y] = instruction.condition_reference();
+                let x = if x { "condition.x" } else { "!condition.x" };
+                let y = if y { "condition.y" } else { "!condition.y" };
+                match instruction.condition_op() {
+                    0 => format!("({x} || {y})"),
+                    1 => format!("({x} && {y})"),
+                    2 => x.to_owned(),
+                    _ => y.to_owned(),
+                }
+            }
+        }
+    }
+
     /// a source's value w/ its swizzle and negation, like shade.vert's source and operand read it
     fn operand(&self, operand: &Operand) -> String {
         let register = operand.register;
@@ -718,7 +831,7 @@ impl<'a> Translator<'a> {
                 format!("v{register}")
             }
         } else if register < 0x20 {
-            format!("temps[{}]", register - 0x10)
+            format!("t{}", register - 0x10)
         } else {
             let uniform = register - 0x20;
             match operand.index {
@@ -968,6 +1081,10 @@ impl<'a> Structured<'a> {
                     // the block ends where it starts, the interpreter pops it at once and both ways go on
                     return Ok(FlowHalt::Continue(next));
                 }
+                // a bool call the folded bools decide not to make, the code goes on past it
+                if matches!(op.opcode, CallU) && self.translator.folded(op) == Some(false) {
+                    return Ok(FlowHalt::Continue(next));
+                }
                 if depth >= BLOCK_LIMIT {
                     return Err(
                         "a call where the interpreter's stack is full and drops it".to_owned()
@@ -981,22 +1098,22 @@ impl<'a> Structured<'a> {
                     self.subroutine(key, depth + 1)?;
                 }
                 let guarded = self.guards.contains(&key);
-                let taken_ = taken(op);
-                match op.opcode {
-                    Call => {
-                        let _ = writeln!(out, "    fn_{destination}_{count}();");
-                        if guarded {
-                            let _ = writeln!(out, "    if (done) {{ return; }}");
-                        }
+                let taken_ = self.translator.taken(op);
+                // a plain call, or a bool one the folded bools make: the call happens, no condition to check
+                let unconditional = matches!(op.opcode, Call)
+                    || (matches!(op.opcode, CallU) && self.translator.folded(op) == Some(true));
+                if unconditional {
+                    let _ = writeln!(out, "    fn_{destination}_{count}();");
+                    if guarded {
+                        let _ = writeln!(out, "    if (done) {{ return; }}");
                     }
-                    _ => {
-                        let _ = writeln!(out, "    if ({taken_}) {{");
-                        let _ = writeln!(out, "        fn_{destination}_{count}();");
-                        if guarded {
-                            let _ = writeln!(out, "        if (done) {{ return; }}");
-                        }
-                        let _ = writeln!(out, "    }}");
+                } else {
+                    let _ = writeln!(out, "    if ({taken_}) {{");
+                    let _ = writeln!(out, "        fn_{destination}_{count}();");
+                    if guarded {
+                        let _ = writeln!(out, "        if (done) {{ return; }}");
                     }
+                    let _ = writeln!(out, "    }}");
                 }
                 Ok(FlowHalt::Continue(next))
             }
@@ -1010,7 +1127,53 @@ impl<'a> Structured<'a> {
                     );
                 }
                 let after = destination + count;
-                let taken_ = taken(op);
+                let taken_ = self.translator.taken(op);
+                // a bool if the folded bools decide runs one block of its own, the
+                // other never, w/ no condition to check
+                let folded = if matches!(op.opcode, IfU) { self.translator.folded(op) } else { None };
+                match folded {
+                    Some(true) => {
+                        let mut then_open = open.clone();
+                        then_open.push(OpenBlock {
+                            kind: BlockKind::If,
+                        });
+                        let halt = self.region(
+                            next,
+                            destination,
+                            &mut then_open,
+                            depth + 1,
+                            in_function,
+                            out,
+                        )?;
+                        return Ok(match halt {
+                            Halt::Finished => FlowHalt::Halt(Halt::Finished),
+                            _ => FlowHalt::Continue(after),
+                        });
+                    }
+                    Some(false) => {
+                        if count > 0 {
+                            let mut else_open = open.clone();
+                            else_open.push(OpenBlock {
+                                kind: BlockKind::If,
+                            });
+                            let halt = self.region(
+                                destination,
+                                after,
+                                &mut else_open,
+                                depth + 1,
+                                in_function,
+                                out,
+                            )?;
+                            return Ok(match halt {
+                                Halt::Finished => FlowHalt::Halt(Halt::Finished),
+                                _ => FlowHalt::Continue(after),
+                            });
+                        }
+                        // no else of its own, nothing of the if runs at all
+                        return Ok(FlowHalt::Continue(after));
+                    }
+                    None => {}
+                }
                 let _ = writeln!(out, "    if ({taken_}) {{");
                 let mut then_open = open.clone();
                 then_open.push(OpenBlock {
@@ -1054,12 +1217,21 @@ impl<'a> Structured<'a> {
                 if destination == next {
                     return Ok(FlowHalt::Continue(next));
                 }
+                let folded = if matches!(op.opcode, JmpU) { self.translator.folded(op) } else { None };
                 if destination >= PROGRAM_SIZE as u32 {
                     // past the program the interpreter gives up, and so does everything
                     if in_function {
                         return Err("a jump from a subroutine past the program".to_owned());
                     }
-                    let taken_ = taken(op);
+                    match folded {
+                        Some(false) => return Ok(FlowHalt::Continue(next)),
+                        Some(true) => {
+                            let _ = writeln!(out, "    return;");
+                            return Ok(FlowHalt::Halt(Halt::Finished));
+                        }
+                        None => {}
+                    }
+                    let taken_ = self.translator.taken(op);
                     return Ok(match op.opcode {
                         JmpU => {
                             let _ = writeln!(out, "    return;");
@@ -1081,19 +1253,23 @@ impl<'a> Structured<'a> {
                         "a jump to {destination}, past this region's end at {boundary}"
                     ));
                 }
-                // the run between here and where it jumps is this jump's alone, walled
-                // off, the code it skips only its other way reaches
-                let taken_ = taken(op);
-                // an inverted bool jump's condition is already a negation, one is enough
-                let skipped = match op.opcode {
-                    JmpU if taken_.starts_with('!') => taken_[1..].to_owned(),
-                    _ => format!("!{taken_}"),
-                };
-                let _ = writeln!(out, "    if ({skipped}) {{");
-                self.region(next, destination, open, depth, in_function, out)?;
-                let _ = writeln!(out, "    }}");
-                // a break inside left the loop around this region, the jump's own way goes on
-                Ok(FlowHalt::Continue(destination))
+                match folded {
+                    // the jump is all this does: nothing runs where it skips, the walk lands where it jumps
+                    Some(true) => Ok(FlowHalt::Continue(destination)),
+                    // the jump never happens, the walk goes on past it
+                    Some(false) => Ok(FlowHalt::Continue(next)),
+                    None => {
+                        // the run between here and where it jumps is this jump's alone, walled
+                        // off, the code it skips only its other way reaches
+                        let taken_ = self.translator.taken(op);
+                        let skipped = format!("!{taken_}");
+                        let _ = writeln!(out, "    if ({skipped}) {{");
+                        self.region(next, destination, open, depth, in_function, out)?;
+                        let _ = writeln!(out, "    }}");
+                        // a break inside left the loop around this region, the jump's own way goes on
+                        Ok(FlowHalt::Continue(destination))
+                    }
+                }
             }
             Loop => {
                 if depth >= BLOCK_LIMIT {
@@ -1104,21 +1280,42 @@ impl<'a> Structured<'a> {
                 let integer = op.instruction.integer_index();
                 let end = destination + 1;
                 let _ = writeln!(out, "    {{");
-                let _ = writeln!(out, "        ivec4 integer = integers[{integer}];");
-                let _ = writeln!(out, "        address.z = integer.y;");
-                let _ = writeln!(
-                    out,
-                    "        for (uint it = 0u; it <= uint(integer.x); it++) {{"
-                );
-                open.push(OpenBlock {
-                    kind: BlockKind::Loop,
-                });
-                let halt = self.region(next, end, open, depth + 1, in_function, out);
-                open.pop();
-                let halt = halt?;
-                // the interpreter adds to the loop's addr register when the run reaches
-                // the loop's end, every round and the last one, and a break skips it
-                let _ = writeln!(out, "            address.z += integer.z;");
+                let rounds = self.translator.spec.map(|spec| spec.integers[integer as usize]);
+                let halt = match rounds {
+                    Some([count, start, step]) => {
+                        // the loop's own rounds, start and step folded in, no integer register read
+                        let _ = writeln!(out, "        address.z = {};", start as i32);
+                        let _ = writeln!(out, "        for (uint it = 0u; it <= {count}u; it++) {{");
+                        open.push(OpenBlock {
+                            kind: BlockKind::Loop,
+                        });
+                        let halt = self.region(next, end, open, depth + 1, in_function, out);
+                        open.pop();
+                        let halt = halt?;
+                        // the interpreter adds to the loop's addr register when the run reaches
+                        // the loop's end, every round and the last one, and a break skips it
+                        let _ = writeln!(out, "            address.z += {};", step as i8 as i32);
+                        halt
+                    }
+                    _ => {
+                        let _ = writeln!(out, "        ivec4 integer = integers[{integer}];");
+                        let _ = writeln!(out, "        address.z = integer.y;");
+                        let _ = writeln!(
+                            out,
+                            "        for (uint it = 0u; it <= uint(integer.x); it++) {{"
+                        );
+                        open.push(OpenBlock {
+                            kind: BlockKind::Loop,
+                        });
+                        let halt = self.region(next, end, open, depth + 1, in_function, out);
+                        open.pop();
+                        let halt = halt?;
+                        // the interpreter adds to the loop's addr register when the run reaches
+                        // the loop's end, every round and the last one, and a break skips it
+                        let _ = writeln!(out, "            address.z += integer.z;");
+                        halt
+                    }
+                };
                 let _ = writeln!(out, "        }}");
                 let _ = writeln!(out, "    }}");
                 Ok(match halt {
@@ -1142,7 +1339,7 @@ impl<'a> Structured<'a> {
                             FlowHalt::Halt(Halt::Broke)
                         }
                         _ => {
-                            let _ = writeln!(out, "    if ({}) {{ break; }}", taken(op));
+                            let _ = writeln!(out, "    if ({}) {{ break; }}", self.translator.taken(op));
                             FlowHalt::Continue(next)
                         }
                     }),
@@ -1218,7 +1415,7 @@ struct Open {
 /// the runs execution can reach from the entry, following it w/ the blocks it has open like shade.vert does,
 /// every way a condition or a loop's count could send it
 /// a block's end is only an end w/ the block open, so the code a subroutine runs into at its end doesn't run
-fn reachable(ops: &[Op], starts: &BTreeSet<u32>, entry: u32) -> Result<BTreeMap<u32, Run>, String> {
+fn reachable(ops: &[Op], starts: &BTreeSet<u32>, entry: u32, spec: Option<Specialization>) -> Result<BTreeMap<u32, Run>, String> {
     let mut runs = BTreeMap::new();
     let mut seen = HashSet::new();
     let mut pending = vec![(entry, Vec::new())];
@@ -1234,7 +1431,7 @@ fn reachable(ops: &[Op], starts: &BTreeSet<u32>, entry: u32) -> Result<BTreeMap<
             match exit {
                 Exit::Fall(next) => pending.push((next, open)),
                 Exit::End => {}
-                Exit::Flow(flow) => pending.extend(follow(&ops[flow as usize], flow, open)),
+                Exit::Flow(flow) => pending.extend(follow(&ops[flow as usize], flow, open, spec)),
             }
         }
     }
@@ -1265,8 +1462,9 @@ fn settle(at: u32, open: Vec<Open>) -> Vec<(u32, Vec<Open>)> {
     settled
 }
 
-/// where a flow instruction can send execution and the blocks it leaves open, both ways where its condition decides
-fn follow(op: &Op, at: u32, open: Vec<Open>) -> Vec<(u32, Vec<Open>)> {
+/// where a flow instruction can send execution and the blocks it leaves open, both ways where
+/// its condition decides, the one way a folded bool instruction decides on
+fn follow(op: &Op, at: u32, open: Vec<Open>, spec: Option<Specialization>) -> Vec<(u32, Vec<Open>)> {
     let (destination, count) = op.instruction.flow_target();
     let next = at + 1;
     let push = |mut open: Vec<Open>, block: Open| {
@@ -1278,14 +1476,31 @@ fn follow(op: &Op, at: u32, open: Vec<Open>) -> Vec<(u32, Vec<Open>)> {
     let call = Open { end: destination + count, back: next, start: destination, is_loop: false };
     match op.opcode {
         OpCode::Call => vec![(destination, push(open, call))],
-        OpCode::CallC | OpCode::CallU => vec![(destination, push(open.clone(), call)), (next, open)],
+        OpCode::CallC => vec![(destination, push(open.clone(), call)), (next, open)],
+        OpCode::CallU => match folded(op, spec) {
+            Some(false) => vec![(next, open)],
+            Some(true) => vec![(destination, push(open, call))],
+            None => vec![(destination, push(open.clone(), call)), (next, open)],
+        },
         OpCode::IfU | OpCode::IfC => {
             let after = destination + count;
             let body = Open { end: next + (destination - next.min(destination)), back: after, start: next, is_loop: false };
             let otherwise = Open { end: after, back: after, start: destination, is_loop: false };
+            if op.opcode == OpCode::IfU {
+                match folded(op, spec) {
+                    Some(true) => return vec![(next, push(open, body))],
+                    Some(false) => return vec![(destination, push(open, otherwise))],
+                    None => {}
+                }
+            }
             vec![(next, push(open.clone(), body)), (destination, push(open, otherwise))]
         }
-        OpCode::JmpC | OpCode::JmpU => vec![(destination, open.clone()), (next, open)],
+        OpCode::JmpC => vec![(destination, open.clone()), (next, open)],
+        OpCode::JmpU => match folded(op, spec) {
+            Some(true) => vec![(destination, open)],
+            Some(false) => vec![(next, open)],
+            None => vec![(destination, open.clone()), (next, open)],
+        },
         OpCode::Loop => {
             let block = Open { end: destination + 1, back: destination + 1, start: next, is_loop: true };
             vec![(next, push(open, block))]
@@ -1306,27 +1521,16 @@ fn broken(mut open: Vec<Open>, next: u32) -> (u32, Vec<Open>) {
     (next, open)
 }
 
-/// is a flow instruction taken, like shade.vert's flow_condition works it out, its fields folded in
-fn taken(op: &Op) -> String {
-    let instruction = op.instruction;
-    let set = format!("((bools & {}u) != 0u)", 1u32 << instruction.bool_index());
+/// a bool flow instruction's condition worked out from the folded bools, none
+/// when the conditions stay runtime reads of the bools uniform
+fn folded(op: &Op, spec: Option<Specialization>) -> Option<bool> {
+    let spec = spec?;
+    let set = spec.bools & (1 << op.instruction.bool_index()) != 0;
     match op.opcode {
-        OpCode::Call | OpCode::Break => "true".to_owned(),
-        OpCode::CallU | OpCode::IfU => set,
-        // the low bit of its count flips it
-        OpCode::JmpU if instruction.0 & 1 == 0 => set,
-        OpCode::JmpU => format!("!{set}"),
-        _ => {
-            let [x, y] = instruction.condition_reference();
-            let x = if x { "condition.x" } else { "!condition.x" };
-            let y = if y { "condition.y" } else { "!condition.y" };
-            match instruction.condition_op() {
-                0 => format!("({x} || {y})"),
-                1 => format!("({x} && {y})"),
-                2 => x.to_owned(),
-                _ => y.to_owned(),
-            }
-        }
+        OpCode::CallU | OpCode::IfU => Some(set),
+        // the low bit of a bool jump's count flips it
+        OpCode::JmpU => Some(set == (op.instruction.flow_target().1 & 1 == 0)),
+        _ => None,
     }
 }
 
@@ -1353,12 +1557,12 @@ fn mask(mask: u32) -> String {
         .collect()
 }
 
-/// an output or temporary register a destination names
+/// an output or temporary register a destination names, the scalars the code keeps its values in
 fn register(destination: u32) -> String {
     if destination < 0x10 {
-        format!("outputs[{destination}]")
+        format!("o{destination}")
     } else {
-        format!("temps[{}]", destination - 0x10)
+        format!("t{}", destination - 0x10)
     }
 }
 
@@ -1370,8 +1574,50 @@ fn semantic(slot: u32, missing: &str) -> String {
     } else if slot >= 64 {
         "0.0".to_owned()
     } else {
-        format!("outputs[{}].{}", slot >> 2, ['x', 'y', 'z', 'w'][(slot & 3) as usize])
+        format!("o{}.{}", slot >> 2, ['x', 'y', 'z', 'w'][(slot & 3) as usize])
     }
+}
+
+/// the output registers the semantics' slots name, one bit each, the ones the
+/// epilogue reads, which the scalars stand ready w/ their first values for
+fn semantic_registers(semantics: &[u32; SEMANTICS]) -> u16 {
+    semantics
+        .iter()
+        .fold(0u16, |mask, &slot| if slot < 64 { mask | 1 << (slot >> 2) } else { mask })
+}
+
+/// the scalar registers the code keeps its values in, in place of the arrays: names
+/// nothing can alias, where temps[3] and outputs[3] read like they might overlap
+fn scalar_registers(temps: u16, outputs: u16) -> String {
+    let names = |prefix: char, mask: u16| {
+        (0..16)
+            .filter(|register| mask & (1 << register) != 0)
+            .map(|register| format!("{prefix}{register}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = String::new();
+    for (prefix, mask) in [('t', temps), ('o', outputs)] {
+        let list = names(prefix, mask);
+        if !list.is_empty() {
+            let _ = writeln!(out, "vec4 {list};");
+        }
+    }
+    out.push('\n');
+    out
+}
+
+/// main()'s first values for the scalar registers, the temps like the unit starts them
+/// (a title counts on an unwritten temp's w of one), the outputs zero
+fn scalar_inits(temps: u16, outputs: u16) -> String {
+    let mut out = String::new();
+    for register in (0..16).filter(|register| temps & (1 << register) != 0) {
+        let _ = writeln!(out, "    t{register} = vec4(0.0, 0.0, 0.0, 1.0);");
+    }
+    for register in (0..16).filter(|register| outputs & (1 << register) != 0) {
+        let _ = writeln!(out, "    o{register} = vec4(0.0);");
+    }
+    out
 }
 
 /// the outputs shade.vert's main writes, one semantic slot a varying
@@ -1422,17 +1668,16 @@ layout(std430, {SET}binding = 7) readonly buffer Inputs {
 };
 "#;
 
-/// what the OpenGL vertex stage reads besides its program, plain uniforms and
-/// the input registers' words riding an unsigned integer texture: a storage
-/// buffer in the vertex stage is what Intel's Gen8 GL driver never finishes
-/// with — its compiler spins forever on the first program that reads one — so
-/// the GL stage takes the paths every driver has had forever, the uniform
-/// arrays the words fill in the order the block lays them out, and the words
-/// of the input registers riding a texture whose rows are 1024 four-word
-/// texels wide, 4096 words a row
+/// what the OpenGL vertex stage reads besides its program, plain uniforms:
+/// a storage buffer in the vertex stage is what Intel's Gen8 GL driver never
+/// finishes with — its compiler spins forever on the first program that reads
+/// one — so the GL stage takes the paths every driver has had forever, the
+/// uniform arrays the words fill in the order the block lays them out, and the
+/// words of the input registers riding a texture whose rows are 1024 four-word
+/// texels wide, 4096 words a row. The bools and the integer ones are not here:
+/// the translation folds the draw's own values into the branches and the loops,
+/// so no shader of its reads them
 const SHADING_UNIFORMS_GL: &str = r#"uniform vec4 floats[96];
-uniform ivec4 integers[4];
-uniform uint bools;
 uniform uint semantics[24];
 uniform vec4 depth_map;
 uniform vec4 viewport;
@@ -1462,10 +1707,11 @@ const INPUT_WORD_GL: &str = r#"uint input_word(uint index) {
 "#;
 
 /// the interpreter state and the helpers its math uses, the same layouts so the
-/// shading stage fills them the same way
-const HELPERS_STATE: &str = r#"vec4 temps[16];
-vec4 outputs[16];
-ivec3 address;
+/// shading stage fills them the same way. The temporary and output registers are
+/// not here: the translation stands a scalar of their own in for each one the
+/// program touches, names nothing can alias, which a driver's alias analysis
+/// sees thru and a slow one compiles fast
+const HELPERS_STATE: &str = r#"ivec3 address;
 bvec2 condition;
 
 float multiply(float a, float b) {
@@ -1819,6 +2065,9 @@ mod tests {
             let unit = unit(&program, 0, &mut random);
             let glsl = compiles(&unit, &semantics(&mut random));
             assert!(!glsl.contains("switch"), "{glsl}");
+            // the registers the code touches are scalars of their own, not the arrays
+            assert!(!glsl.contains("temps["), "{glsl}");
+            assert!(!glsl.contains("outputs["), "{glsl}");
         }
     }
 
@@ -1890,21 +2139,23 @@ mod tests {
     }
 
     /// a program w/ a call, an if w/ an else, a loop, a break and a jump over one
-    /// instruction comes out structured: real control flow, no machine anywhere in it
+    /// instruction comes out structured: real control flow, no machine anywhere in it,
+    /// the condition registers' reads the only flow checks left, the bool and integer
+    /// ones folded into the code
     #[test]
     fn structured_flow_comes_out_structured() {
         let mut random = Random(15);
         let mut program = vec![0u32; PROGRAM_SIZE];
-        // a call over 4 instructions
-        program[0] = (0x24 << 26) | (30 << 10) | 4;
+        // a conditional call over 4 instructions
+        program[0] = (0x25 << 26) | (1 << 22) | (30 << 10) | 4;
         // an if over the next 3 w/ 2 of else
         program[1] = (0x27 << 26) | (1 << 22) | (5 << 10) | 2;
         // a loop whose body runs 8..16
         program[7] = (0x29 << 26) | (15 << 10);
         // a conditional break inside it
         program[9] = (0x23 << 26) | (1 << 22);
-        // a jump over the one instruction past it
-        program[11] = (0x2C << 26) | (13 << 10);
+        // a conditional jump over the one instruction past it
+        program[11] = (0x2C << 26) | (1 << 22) | (13 << 10);
         program[17] = 0x22 << 26;
         for at in [2, 3, 4, 5, 6, 8, 10, 12, 13, 14, 15, 16] {
             program[at] = arithmetic(&mut random);
@@ -1919,6 +2170,9 @@ mod tests {
         assert!(glsl.contains("for (uint"), "{glsl}");
         assert!(glsl.contains("break;"), "{glsl}");
         assert!(glsl.contains("if (!"), "{glsl}");
+        // the registers the code touches are scalars of their own, not the arrays
+        assert!(!glsl.contains("temps["), "{glsl}");
+        assert!(!glsl.contains("outputs["), "{glsl}");
     }
 
     /// what the structured translation makes of a game-shaped program — a
@@ -1945,7 +2199,7 @@ mod tests {
         let unit = unit(&program, 0, &mut random);
         let semantics = semantics(&mut random);
         let glsl = compiles(&unit, &semantics);
-        let machine = Translator::new(&unit.prepared().expect("prepared"), 0)
+        let machine = Translator::new(&unit.prepared().expect("prepared"), 0, None)
             .expect("the program split")
             .machine_gl(&semantics);
         println!(
@@ -1962,4 +2216,73 @@ mod tests {
             glsl.len() < machine.len(),
             "the structured program did not shrink"
         );
-    }}
+    }
+
+    /// the bool flow a program names folds into the code: w/ the bits set the if's body,
+    /// the call and the jumped-over code's other side come out as straight code, the dead
+    /// sides not at all, and w/ them clear the other way. Either way no bool uniform
+    /// anywhere, the values the draw carries baked in
+    #[test]
+    fn bool_flow_folds_into_the_code() {
+        let mut program = vec![0u32; PROGRAM_SIZE];
+        let mov = |destination: u32, source: u32| (0x13 << 26) | (destination << 21) | (source << 12);
+        // an if on bool 0, its body the one instruction after it, its else the two past that
+        program[0] = (0x27 << 26) | (2 << 10) | 2;
+        program[1] = mov(0x11, 0x21);
+        program[2] = mov(0x12, 0x21);
+        program[3] = mov(0x12, 0x22);
+        // a call on bool 1 over the one instruction at 30
+        program[4] = (0x26 << 26) | (1 << 22) | (30 << 10) | 1;
+        // a jump over the one instruction past it on bool 2, taken when the bit is set
+        program[5] = (0x2D << 26) | (2 << 22) | (7 << 10);
+        program[6] = mov(0x14, 0x23);
+        program[7] = 0x22 << 26;
+        program[30] = mov(0x13, 0x22);
+        let semantics = [u32::MAX; SEMANTICS];
+        let glsl = |bools: u16| {
+            let mut unit = ShaderUnit::new();
+            const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
+            unit.descriptors[0] = 0xF | IDENTITY;
+            unit.program.copy_from_slice(&program);
+            unit.bool_uniforms = bools;
+            unit.prepare();
+            unit.translate_gl(&semantics).expect("the program translated")
+        };
+        let set = glsl(0b111);
+        assert!(!set.contains("bools"), "{set}");
+        assert!(set.contains("t1 = "), "{set}");
+        assert!(!set.contains("t2 = "), "{set}");
+        assert!(set.contains("void fn_30_1()") && set.contains("t3 = "), "{set}");
+        assert!(!set.contains("t4 = "), "{set}");
+        let clear = glsl(0);
+        assert!(!clear.contains("bools"), "{clear}");
+        assert!(!clear.contains("t1 = "), "{clear}");
+        assert!(clear.contains("t2 = "), "{clear}");
+        assert!(!clear.contains("fn_30_1") && !clear.contains("t3 = "), "{clear}");
+        assert!(clear.contains("t4 = "), "{clear}");
+    }
+
+    /// a loop's own rounds, start and step fold in from the integer register it names,
+    /// no integer uniform anywhere
+    #[test]
+    fn a_loop_folds_its_integer_register() {
+        let mut random = Random(18);
+        let mut program = vec![0u32; PROGRAM_SIZE];
+        // a loop over integer 2, its body the one instruction after it
+        program[0] = (0x29 << 26) | (2 << 22) | (1 << 10);
+        program[1] = arithmetic(&mut random);
+        program[2] = 0x22 << 26;
+        let mut unit = ShaderUnit::new();
+        for (i, &word) in program.iter().enumerate() {
+            unit.program[i] = word;
+        }
+        unit.int_uniforms[2] = [5, 10, 3, 0];
+        unit.prepare();
+        let glsl = unit.translate_gl(&semantics(&mut random)).expect("the program translated");
+        assert!(glsl.contains("for (uint it = 0u; it <= 5u; it++)"), "{glsl}");
+        assert!(glsl.contains("address.z = 10;"), "{glsl}");
+        assert!(glsl.contains("address.z += 3;"), "{glsl}");
+        assert!(!glsl.contains("integers"), "{glsl}");
+        assert!(!glsl.contains("bools"), "{glsl}");
+    }
+}

@@ -1057,15 +1057,41 @@ pub(crate) struct OpenGlRasterizer {
     indices_buffer: glow::Buffer,
 }
 
-/// what one compiled vertex program goes by
-type ShadedKey = (u64, u32, [u32; crate::shader::glsl::SEMANTICS]);
+/// what one compiled vertex program goes by: the program's fingerprint, its
+/// entry point and the semantics it hands the varyings by, then the uniform
+/// values the translation folds in — the bool registers its bool flow
+/// instructions read and the integer registers its loops read, whose values the
+/// folded branches and loops bake into the code. A draw whose folded values
+/// changed gets a shader of its own made instead of a wrong one
+pub(crate) type ShadedKey = (
+    u64,
+    u32,
+    [u32; crate::shader::glsl::SEMANTICS],
+    u16,
+    [[u8; 3]; 4],
+);
 
 /// what a shaded draw's program goes by, for the compile states to sit under
 pub(super) fn shaded_key(
     unit: &crate::shader::ShaderUnit,
     semantics: [u32; crate::shader::glsl::SEMANTICS],
 ) -> ShadedKey {
-    (unit.fingerprint(), unit.entry_point, semantics)
+    let (flow_bools, flow_integers) = unit.flow_registers();
+    let integers = std::array::from_fn(|register| {
+        if flow_integers & (1 << register) != 0 {
+            let values = unit.int_uniforms[register];
+            [values[0], values[1], values[2]]
+        } else {
+            [0; 3]
+        }
+    });
+    (
+        unit.fingerprint(),
+        unit.entry_point,
+        semantics,
+        unit.bool_uniforms & flow_bools,
+        integers,
+    )
 }
 
 /// a vertex stage for one translated program: the stage program alone and the

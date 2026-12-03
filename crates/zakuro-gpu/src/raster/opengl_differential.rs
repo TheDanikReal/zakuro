@@ -3620,6 +3620,125 @@ fn opengl_vertex_control_flow_matches_the_cpu() {
     );
 }
 
+/// a vertex program whose bool flow the translation folds in: an if w/ an else,
+/// a call and a jump over an instruction, all on the bool registers, the bits
+/// set. The color the program leaves depends on the branches the folds pick and
+/// the ones they leave dead, so the pixels can only come out the same when the
+/// folded GLSL runs exactly like the interpreter reads the bools
+#[test]
+fn opengl_vertex_bool_flow_matches_the_cpu() {
+    let Some(mut resources) = opengl_resources() else {
+        return;
+    };
+    let mut registers = registers(0);
+    const IDENTITY: u32 = 0x1B << 5 | 0x1B << 14 | 0x1B << 23;
+    let mut unit = ShaderUnit::new();
+    unit.descriptors[0] = 0xF | IDENTITY;
+    let mul = |destination: u32, wide: u32, narrow: u32| {
+        (0x08 << 26) | (destination << 21) | (wide << 12) | (narrow << 7)
+    };
+    let add = |destination: u32, wide: u32, narrow: u32| {
+        (0x00 << 26) | (destination << 21) | (wide << 12) | (narrow << 7)
+    };
+    let mov = |destination: u32, source: u32| (0x13 << 26) | (destination << 21) | (source << 12);
+    // acc = c1, then the flow: the body of the if, the else w/ its own two adds,
+    // the call, the jump over the one instruction, the outputs and the end
+    unit.program[..11].copy_from_slice(&[
+        mov(0x1F, 0x21),
+        // an if on bool 0, its body the one instruction after it, its else the two past that
+        (0x27 << 26) | (3 << 10) | 2,
+        add(0x1F, 0x22, 0x1F),
+        add(0x1F, 0x23, 0x1F),
+        add(0x1F, 0x23, 0x1F),
+        // a call on bool 1 that multiplies by c4 and adds c2, coming back
+        (0x26 << 26) | (1 << 22) | (20 << 10) | 2,
+        // a jump over the one instruction past it on bool 2, taken when the bit is set
+        (0x2D << 26) | (2 << 22) | (8 << 10),
+        add(0x1F, 0x23, 0x1F),
+        mov(0x01, 0x1F),
+        mov(0x00, 0x00),
+        0x22 << 26,
+    ]);
+    // the subroutine at 20, over 2 instructions
+    unit.program[20] = mul(0x1F, 0x24, 0x1F);
+    unit.program[21] = add(0x1F, 0x22, 0x1F);
+    // bools 0, 1 and 2 set: the if's body, the call and the jump all taken
+    unit.bool_uniforms = 0b111;
+    unit.float_uniforms[1] = [0.0625, 0.0625, 0.0625, 1.0];
+    unit.float_uniforms[2] = [0.25, 0.25, 0.25, 1.0];
+    unit.float_uniforms[3] = [0.5, 0.5, 0.5, 1.0];
+    unit.float_uniforms[4] = [2.0, 2.0, 2.0, 1.0];
+    unit.prepare();
+
+    // position out of register 0 and color out of 1, both enabled
+    registers[REG_SHADER_OUTPUT_TOTAL] = 2;
+    registers[REG_SHADER_OUTPUT_MAP] = 0x0302_0100;
+    registers[REG_SHADER_OUTPUT_MAP + 1] = 0x0B0A_0908;
+    registers[REG_VS_OUTPUT_MASK] = 0b11;
+
+    // one triangle over the target, the color the program itself works out
+    let inputs: Vec<[Vec4; INPUT_REGISTERS]> = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]
+        .into_iter()
+        .map(|[x, y]| {
+            let mut input = [shader::ZERO; INPUT_REGISTERS];
+            input[0] = [x, y, -0.5, 1.0];
+            input
+        })
+        .collect();
+
+    // the body's add, the call's multiply and add: [0.875, 0.875, 0.875, 3.0], the
+    // same at every vertex, the program reading nothing of the inputs but the position
+    let color = [0.875, 0.875, 0.875, 3.0];
+    let placed = placed_triangles(
+        &registers,
+        &inputs
+            .iter()
+            .map(|input| Vertex {
+                clip: [input[0][0], input[0][1], input[0][2], input[0][3]],
+                color,
+                texcoords: [[0.0; 2]; 3],
+                quaternion: [0.0; 4],
+                view: [0.0; 3],
+                texcoord0_w: 1.0,
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut cpu = CountingMemory::zeroed(0x1_0000);
+    let mut gl = CountingMemory::zeroed(0x1_0000);
+    rasterize_unshaded(
+        &registers,
+        &mut cpu,
+        &mut Resources::default(),
+        &unit,
+        &unit,
+        &inputs,
+    );
+    rasterize_unshaded(&registers, &mut gl, &mut resources, &unit, &unit, &inputs);
+    let renderer = resources
+        .opengl
+        .as_ref()
+        .expect("the OpenGL renderer is up");
+    assert!(
+        renderer.shades_on_the_gpu(),
+        "the vertex shader never linked on the GPU, the draw shaded on the CPU",
+    );
+    resolve(&mut resources, &mut gl, 0);
+    assert_images_close(
+        &cpu,
+        &gl,
+        &placed,
+        1,
+        "vertex bool flow shaded on the GPU",
+    );
+    // the color the trace above works out, the guest's ABGR bytes reading
+    // [alpha, blue, green, red], each channel clamped and floored
+    assert_eq!(
+        image(&gl)[4 * BUFFER as usize + 4],
+        [255, 223, 223, 223],
+        "the covered pixel did not come out of the folded branches",
+    );
+}
+
 
 /// the OpenGL resources, w/ the compile worker running on a context of its own
 fn opengl_resources_with_worker() -> Option<Resources> {

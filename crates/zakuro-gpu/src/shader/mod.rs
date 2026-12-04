@@ -2,7 +2,7 @@
 
 pub mod isa;
 mod batch;
-#[cfg(feature = "vulkan")]
+#[cfg(any(feature = "vulkan", feature = "opengl"))]
 pub(crate) mod glsl;
 #[cfg(feature = "jit")]
 mod jit;
@@ -223,6 +223,13 @@ impl ShaderUnit {
     /// the input registers the program reads, one bit each, all of them till it's prepared
     pub fn inputs_read(&self) -> u16 {
         self.decoded.as_ref().map_or(u16::MAX, |program| program.inputs)
+    }
+
+    /// the bool registers the program's bool flow instructions name and the integer ones its
+    /// loops name, one bit each, all of them till it's prepared, so a draw's key can carry
+    /// only the values a translated shader folds in and no others
+    pub fn flow_registers(&self) -> (u16, u8) {
+        self.decoded.as_ref().map_or((u16::MAX, 0xF), |program| (program.flow_bools, program.flow_integers))
     }
 
     /// a hash of the program and its descriptors, the same for the same words
@@ -515,6 +522,10 @@ pub struct Program {
     /// the input registers anything reads and the output registers anything writes, one bit each
     inputs: u16,
     outputs: u16,
+    /// the bool registers the program's bool flow instructions name and the integer ones its
+    /// loops name, one bit each, the values a translation folds the unit's current ones in by
+    flow_bools: u16,
+    flow_integers: u8,
     /// a hash of the words it came from, which the GPU keeps programs by
     fingerprint: u64,
 }
@@ -527,6 +538,7 @@ impl Program {
     fn decode_as(unit: &ShaderUnit, fingerprint: u64) -> Program {
         let ops: Box<[Op]> = unit.program.iter().map(|&word| Op::decode(Instruction(word), &unit.descriptors)).collect();
         let (mut inputs, mut outputs) = (0u16, 0u16);
+        let (mut flow_bools, mut flow_integers) = (0u16, 0u8);
         for op in ops.iter() {
             let sources = match op.opcode {
                 OpCode::Mad | OpCode::MadI => 3,
@@ -542,8 +554,13 @@ impl Program {
             if op.opcode.writes() && op.destination < 0x10 {
                 outputs |= 1 << op.destination;
             }
+            match op.opcode {
+                OpCode::CallU | OpCode::IfU | OpCode::JmpU => flow_bools |= 1 << op.instruction.bool_index(),
+                OpCode::Loop => flow_integers |= 1 << op.instruction.integer_index(),
+                _ => {}
+            }
         }
-        Program { ops, inputs, outputs, fingerprint }
+        Program { ops, inputs, outputs, flow_bools, flow_integers, fingerprint }
     }
 }
 

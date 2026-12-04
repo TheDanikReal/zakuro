@@ -21,6 +21,9 @@ pub enum Backend {
         presenter: GlPresenter,
         context: PossiblyCurrentContext,
         surface: Surface<WindowSurface>,
+        /// the config the context came from, a compile worker's context of its
+        /// own is made from it
+        config: glutin::config::Config,
     },
     Vulkan(VulkanPresenter),
     /// no window output, used when a backend couldn't start but the emulator should still run
@@ -60,6 +63,7 @@ impl Backend {
                 presenter,
                 context,
                 surface,
+                ..
             } => {
                 presenter.resize(width, height);
                 surface.resize(
@@ -86,6 +90,75 @@ impl Backend {
     pub fn shared_device(&self) -> Option<std::sync::Arc<SharedDevice>> {
         match self {
             Backend::Vulkan(presenter) => presenter.shared_device(),
+            _ => None,
+        }
+    }
+
+    pub fn shared_opengl_context(&self) -> Option<zakuro_gpu::SharedOpenGlContext> {
+        match self {
+            Backend::OpenGl { presenter, .. } => Some(presenter.shared_context()),
+            _ => None,
+        }
+    }
+
+    /// makes the compile worker's thread an OpenGL context of its own, off the
+    /// same display and config the window's context came from, made current on
+    /// a pbuffer of its own so the driver's compiles run there and nowhere the
+    /// draws wait on
+    pub fn compile_context(&self) -> Option<zakuro_gpu::CompileContextFactory> {
+        match self {
+            Backend::OpenGl { config, .. } => {
+                let display = config.display();
+                let config = config.clone();
+                Some(zakuro_gpu::CompileContextFactory(std::sync::Arc::new(move || {
+                    // the same ask the window's context made, 4.3 first, then
+                    // whatever the driver's default names, since compiling a
+                    // 430 core shader wants a context that runs one
+                    let make_attributes = |version: Option<Version>| {
+                        ContextAttributesBuilder::new()
+                            .with_context_api(ContextApi::OpenGl(version))
+                            .build(None)
+                    };
+                    let not_current = unsafe {
+                        match display.create_context(&config, &make_attributes(Some(Version::new(4, 3)))) {
+                            Ok(context) => context,
+                            Err(error) => {
+                                log::info!("OpenGL 4.3 unavailable for the compile worker ({error}), its default context");
+                                display
+                                    .create_context(&config, &make_attributes(None))
+                                    .map_err(|error| format!("the compile context would not be made, {error}"))?
+                            }
+                        }
+                    };
+                    let surface = unsafe {
+                        display
+                            .create_pbuffer_surface(
+                                &config,
+                                &glutin::surface::SurfaceAttributesBuilder::<glutin::surface::PbufferSurface>::new()
+                                    .build(
+                                        std::num::NonZeroU32::new(1).unwrap(),
+                                        std::num::NonZeroU32::new(1).unwrap(),
+                                    ),
+                            )
+                            .map_err(|error| format!("the compile surface would not be made, {error}"))?
+                    };
+                    let context = not_current
+                        .make_current(&surface)
+                        .map_err(|error| format!("the compile context would not go current, {error}"))?;
+                    // the glutin context and surface stay on the worker's thread
+                    // for its whole life, its glow context loads its pointers off
+                    // the current one; the thread is one per process, so the
+                    // objects leaking till exit cost nothing
+                    std::mem::forget((context, surface));
+                    // the factory may be asked for another context later, so
+                    // the loader gets its own copy of the display handle
+                    let loader_display = display.clone();
+                    Ok(zakuro_gpu::context_from_loader(move |name| {
+                        let name = std::ffi::CString::new(name).expect("no nul in a GL name");
+                        loader_display.get_proc_address(&name)
+                    }))
+                })))
+            }
             _ => None,
         }
     }
@@ -142,6 +215,7 @@ impl Backend {
                 presenter,
                 context,
                 surface,
+                ..
             } => {
                 presenter.present(top, bottom, right, overlay)?;
                 surface
@@ -182,12 +256,22 @@ fn create_opengl(
         .as_raw();
 
     let display = config.display();
-    // ask for 3.3 core, that's what the presentation shaders need
-    let context_attributes = ContextAttributesBuilder::new()
-        .with_context_api(ContextApi::OpenGl(Some(Version::new(3, 3))))
-        .build(Some(raw_handle));
-    let not_current = unsafe { display.create_context(&config, &context_attributes) }
-        .map_err(|e| format!("could not create an OpenGL 3.3 context: {e}"))?;
+    // prefer 4.3 for the hardware rasterizer, while retaining 3.3 presentation on older drivers
+    let make_attributes = |version| {
+        ContextAttributesBuilder::new()
+            .with_context_api(ContextApi::OpenGl(Some(version)))
+            .build(Some(raw_handle))
+    };
+    let not_current = match unsafe {
+        display.create_context(&config, &make_attributes(Version::new(4, 3)))
+    } {
+        Ok(context) => context,
+        Err(error_43) => {
+            log::info!("OpenGL 4.3 unavailable ({error_43}), trying OpenGL 3.3 for presentation");
+            unsafe { display.create_context(&config, &make_attributes(Version::new(3, 3))) }
+                .map_err(|error| format!("could not create an OpenGL 4.3 or 3.3 context: {error}"))?
+        }
+    };
 
     let surface_attributes = window
         .build_surface_attributes(Default::default())
@@ -208,7 +292,7 @@ fn create_opengl(
     let size = window.inner_size();
     let presenter = unsafe {
         GlPresenter::new(
-            |name| {
+            move |name| {
                 let name = std::ffi::CString::new(name).unwrap();
                 display.get_proc_address(&name)
             },
@@ -223,6 +307,7 @@ fn create_opengl(
             presenter,
             context,
             surface,
+            config,
         },
     ))
 }
